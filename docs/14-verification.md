@@ -154,6 +154,18 @@ repository 的测试 schema 使用 `rag_it_<UTC 时间戳>_<随机>`，连接带
 
 新增验证结果写明日期、被测版本/改动范围、命令、真实/替身边界、结果、证据位置、未满足项；必要时更新上表。临时端口、PID、曾经使用的账号和重复清理日志留在本地运行产物，不写入现行部署说明。
 
+### EVALS-BM25-004：BM25版本固定题集回归对比（2026-11-27）
+
+任务：Exploration / L3（授权的隔离真实模型测试）与Documentation / L1。用户要求先保留EVALS-SCALE-003，再用已有BM25实现重测同200篇/200题。起始为`dev@62436f3559525b3dc54fa42ab4736b0dfa400016`加用户23个未提交文件；快照及diff保留，不把HEAD当作完整BM25源码身份、不提交用户实现。完整数值、逐题改善/退步、方法和局限见 [对比报告](../benchmarks/results/20261127-bm25-comparison.md)，旧EVALS-SCALE-003结论原样保留。
+
+- C01/C05：保持数据哈希、模型配置、题序、150/50划分和TopN30/TopK5/阈值0.3；两隔离run各导入200文档/2374片，正文/元数据逐项与旧基线一致。800检索与200问答均成功；600次启用关键词检索均正常完成BM25/fusion，无关键词降级；200问答均knowledge_base、无Rerank fallback。两组容器已停止、卷保留。
+- C02/C03/C04：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s benchmarks/tests -v` 63项通过；纯离线重评旧样本与旧evals一致；新200份标签绑定实际答案/引用哈希。主代理未修改应用/测量工具，故不新建行为Red/Break或重复应用全量构建；用户BM25自身的验证范围仍见FEAT-BM25-001，不把本轮单库评测当自动多库分支验收。
+- C06：旧1,094份非private证据已逐文件校验归档，旧目录保持不动；当前源码与数据在两run中冻结。数据库/分词变化导致工具报告`measurementIdentity differs`，保留原检查并另列描述性差值；无CI质量门禁、远端CI、生产部署或推送。最终独立审查RFINAL完成135项核验，无可证实问题：原始样本/指标/逐题配对/审核哈希/时延/归档与用户改动保留均通过。
+
+子任务A只读调查比较边界；JW/JP/JO/JH各自亲读50题新答案/实际引用且不先看旧标签，分别45/46/49/46通过，仅写/tmp标签、未改项目。主代理完成基线保留、运行、标签整合、全部14个partial/7个改善题/40个缺资料答案复核、指标和报告，RFINAL独立复算通过135项核验、抽查H24/W20/O42边界并确认无可证实问题；未修改项目，未重复语义通读200题。AI来源可见非盲审不是专家盲评，test50已读只能称固定集回归；H24沿用冻结标准并披露歧义。无新增LESSONS事项。
+
+证据：`output/evals-bm25-20261127/`的baseline-preservation.json、baseline-20261125.tar.gz、source-snapshot、user-baseline.patch/json、run-plan.json、execution.json、comparison.json、审核包/标签/最终manifest；新run在`output/benchmarks/kubernetes-200-bm25-{dev,test}-20261127/`。output被Git忽略，持久数值与局限保存在上述仓库报告。本地交付仅包含本轮报告和交接/验收增量，用户23个文件的原改动保留。
+
 ### EVALS-SCALE-003：官方200文档与200题基线（2026-11-25–26）
 
 任务：**Implementation / L2**（语料、工具扩容）及 **Exploration / L3**（隔离真实模型运行）。用户认可扩大规模并明确选择公开官方技术文档，继续不做CI门禁。基线为干净的 `dev@911f2c6d6db77f8aceb2459c9d48ea647eca7b18`；不改应用RAG、默认模型或业务库。
