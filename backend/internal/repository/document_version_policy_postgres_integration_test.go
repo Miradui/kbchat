@@ -19,6 +19,7 @@ func TestPostgresDocumentVersionPolicyAcrossRecallPaths(t *testing.T) {
 		`CREATE TABLE knowledge_bases (id UUID PRIMARY KEY, deleted_at TIMESTAMPTZ)`,
 		`CREATE TABLE documents (id UUID PRIMARY KEY, knowledge_base_id UUID NOT NULL, filename TEXT, status TEXT, superseded_by_id UUID REFERENCES documents(id) ON DELETE SET NULL, deleted_at TIMESTAMPTZ)`,
 		`CREATE TABLE document_chunks (id UUID PRIMARY KEY, document_id UUID REFERENCES documents(id) ON DELETE CASCADE, knowledge_base_id UUID, chunk_index INT, content TEXT, page_number INT, metadata JSONB, embedding vector(3), search_vector tsvector)`,
+		`CREATE INDEX idx_chunks_content_bm25 ON document_chunks USING paradedb (id, knowledge_base_id, document_id, (content::pdb.jieba('trim=true', 'search_mode=true', 'remove_long=64')))`,
 	} {
 		if err := db.Exec(sql).Error; err != nil {
 			t.Fatal(err)

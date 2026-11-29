@@ -1,6 +1,6 @@
 # 数据库设计
 
-数据库为PostgreSQL + pgvector，需启用 `CREATE EXTENSION IF NOT EXISTS vector`。当前dev的迁移最高为 **049**，以 [SQL迁移](../backend/migrations) 和 [启动检查](../backend/internal/database/database.go) 核对实际要求。本页SQL是字段/关系摘录，不替代迁移；初始化、升级和备份见 [部署运维](13-deployment.md#7-数据库初始化和升级)。权限以 [API能力矩阵](04-api-design.md#权限与能力矩阵) 为准。
+数据库为PostgreSQL + pgvector + pg_search（推荐使用 `paradedb/paradedb:v0.26.8-pg16`），需启用 `CREATE EXTENSION IF NOT EXISTS vector` 与 `CREATE EXTENSION IF NOT EXISTS pg_search`。当前dev的迁移最高为 **050**，以 [SQL迁移](../backend/migrations) 和 [启动检查](../backend/internal/database/database.go) 核对实际要求。本页SQL是字段/关系摘录，不替代迁移；初始化、升级和备份见 [部署运维](13-deployment.md#7-数据库初始化和升级)。权限以 [API能力矩阵](04-api-design.md#权限与能力矩阵) 为准。
 
 表按账户、知识管理、文档、任务、会话和评测分组，迁移补充集中在文末。不得把文件二进制写入数据库。
 
@@ -247,7 +247,7 @@ CREATE TABLE document_chunks (
 
 `embedding vector(1536)` 是当前默认值，必须与 `EMBEDDING_DIMENSION=1536` 保持一致。使用 Qwen3 Embedding 时需要在 Provider 调用中显式请求输出 1536 维。更换 embedding 模型维度时，必须新增数据库 migration 修改向量维度并重建索引。
 
-`search_vector` 是关键词召回使用的词元索引（迁移 024 引入）。它由后端 `internal/document/lexer` 生成 tsvector 字面量并以 `::tsvector` 写入，不是 `to_tsvector()` 对 `content` 的解析结果，因此不依赖任何 PostgreSQL 中文分词扩展；索引与查询必须使用同一分词器。该列在 chunk 发布事务中与 `embedding` 一起写入；迁移 024 之前发布的 chunk 该列为 `NULL`，需运行 `go run ./cmd/reindex-keywords` 回填，回填前这些 chunk 只参与向量召回。分词规则变更后同样需要重跑回填。
+`search_vector` 是早期的关键词词元列（迁移 024 引入），现保留为过渡兼容列；自迁移 **050** 起，关键词召回已切换为 ParadeDB `pg_search` BM25 索引（`idx_chunks_content_bm25`），直接对 `content` 使用 `pdb.jieba('trim=true', 'search_mode=true', 'remove_long=64')` 分词建立索引，并将 `id`、`knowledge_base_id`、`document_id` 纳入索引以下推过滤条件。迁移 050 可重复执行，与 `embedding` 一样无需外部分词表同步；`cmd/reindex-keywords` 仍保留用于过渡期维护 `search_vector`。
 
 `document_chunks(document_id, knowledge_base_id)` 通过复合外键引用 `documents(id, knowledge_base_id)`；chunk 的冗余知识库字段必须与所属文档一致。检索同时校验两侧 `knowledge_base_id`，不得只信任 chunk 冗余字段。
 
@@ -510,6 +510,15 @@ WITH (m = 16, ef_construction = 64);
 CREATE INDEX idx_chunks_search_vector
 ON document_chunks
 USING gin (search_vector);
+
+CREATE INDEX idx_chunks_content_bm25
+ON document_chunks
+USING paradedb (
+    id,
+    knowledge_base_id,
+    document_id,
+    (content::pdb.jieba('trim=true', 'search_mode=true', 'remove_long=64'))
+);
 ```
 
 向量索引自迁移 024 起为 HNSW，替换了早期的 `idx_chunks_embedding`（ivfflat）；HNSW 不需要在数据到位后重建，增量写入后的召回率更稳定。查询时后端在事务内 `SET LOCAL hnsw.ef_search = max(40, vectorTopN)`，保证 HNSW 至少返回请求数量的候选。全新数据库依次执行 001–024 时，早期迁移创建的 ivfflat 索引会在 024 中被删除，空表上的代价可以忽略。
@@ -575,3 +584,7 @@ USING gin (search_vector);
 ## 文档任务追踪上下文（049）
 
 `049_document_job_traceparent.sql` 增加 `document_jobs.traceparent VARCHAR(55) NOT NULL DEFAULT ''`，用于恢复worker父上下文，历史任务不回填，也不公开到DTO。模型、worker和启动只读检查均已接入；缺列时启动明确拒绝。该迁移可重复执行，与 `049_retire_personal_chat_features.sql` 保留各自已使用的完整文件名；新库按文件名执行全部迁移，已有库分别补齐缺失文件，两者互不依赖。监控合同见 [可观测性](38-observability.md)。
+
+## ParadeDB BM25 关键词索引（050）
+
+`050_paradedb_bm25.sql` 安装 `vector` 与 `pg_search` 扩展，并在 `document_chunks` 上创建 `idx_chunks_content_bm25`（`USING paradedb (id, knowledge_base_id, document_id, (content::pdb.jieba('trim=true', 'search_mode=true', 'remove_long=64')))`）。要求 PostgreSQL 的 `shared_preload_libraries` 包含 `pg_search`（仓库 Compose、CI 和基准环境已统一锁定 `paradedb/paradedb:v0.26.8-pg16`）。启动只读校验会核对 `pg_search` 扩展和 `idx_chunks_content_bm25` 索引存在，缺失时拒绝启动。现有 `search_vector` 列与写入路径在过渡期内保持保留，不破坏回退和既有基准数据导入。

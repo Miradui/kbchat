@@ -1,10 +1,12 @@
 # 当前交接
 
-更新：2026-11-26。此页只保留继续工作需要的状态；详细合同见 [文档导航](README.md)，验证记录见 [验证与发布验收](14-verification.md)，未关闭工作见 [有效待办](15-backlog.md)。
+更新：2026-11-27。此页只保留继续工作需要的状态；详细合同见 [文档导航](README.md)，验证记录见 [验证与发布验收](14-verification.md)，未关闭工作见 [有效待办](15-backlog.md)。
 
 ## 当前代码与工作区
 
 - 已完成BM25版本同题回归：旧200文档/200题证据保留并归档；关键词Top30完整覆盖109→157/160，混合Top5为118→139/160，默认精排Top5为149→150/160；严格回答181→186/200（90.5%→93%），固定网络存储test42→46/50。标准检索P50为5.81→2.74秒，首字P95基本持平、P99变慢，不能泛称整体快一半。模型/语料/参数一致，但包含分词/数据库版本和改写波动；这次不是全新保留集。结果与限制见 [BM25对比报告](../benchmarks/results/20261127-bm25-comparison.md)，验收见 [EVALS-BM25-004](14-verification.md#evals-bm25-004bm25版本固定题集回归对比2026-11-27)。本任务仅记录评测，BM25用户实现仍保留未提交；未加质量CI门禁、推送或部署。
+
+- 已将关键词检索升级为 **ParadeDB `pg_search` BM25**（`paradedb/paradedb:v0.26.8-pg16`，内置 `pgvector 0.8.6` 与 `pg_search 0.26.8`）：新增幂等迁移 `050_paradedb_bm25.sql` 在 `document_chunks.content` 上创建 `idx_chunks_content_bm25`（`pdb.jieba('trim=true', 'search_mode=true', 'remove_long=64')`），新增 `lexer.BM25Query` 清洗查询标点、返回原始非负 BM25 分、将自动多库关键词召回合并为单条 `SearchByKeywordAcrossKBs` 查询，并更新前端测试面板标签与启动 Schema/`doctor` 检查。本机 OrbStack 数据库已备份（`output/local-env/backups/pre-paradedb-20261127.dump`）并升级恢复至 ParadeDB，隔离集成测试、`benchmarks smoke`、后端门禁及受影响前端测试/构建通过；未提交或推送，未做新 BM25 版本的 48/200 题真实模型 A/B 评测。详见 [FEAT-BM25-001](14-verification.md#feat-bm25-001paradedb-bm25-关键词检索升级2026-11-27)。
 
 - 已完成公开官方文档扩大评测：200篇Kubernetes中文文档、2374切片、200题（150dev/50网络存储主题test）；标准原问句检索完整依据149/160（93.13%）、文档Recall@5为98.75%，严格回答181/200（90.5%），保留集42/50（84%）。跨文档仅17/29严格通过；40道缺资料题未编造所求值，但2条附加解释不够准确。800检索与200问答均完成，首字P50/P95为7.40/12.96秒。工具支持split与入库诊断，真实运行前冻结语料与参数；两隔离环境已停止、证据保留。范围、AI审核/H24歧义及验证详见 [EVALS-SCALE-003](14-verification.md#evals-scale-003官方200文档与200题基线2026-11-2526)。未调参、加CI门禁、推送或部署。
 
@@ -43,7 +45,7 @@
 
 ## 环境与部署限制
 
-- 2026-11-19本轮dev源码最高迁移为 **049**，要求以 [数据库设计](03-database-design.md) 和实际启动检查为准。最近明确记录的业务库升级仍为2026-10-20执行034–047；本次未查询业务库，不能宣称048/049已执行或把旧记录当作当前库状态。
+- 2026-11-27本轮dev源码最高迁移为 **050**（`050_paradedb_bm25.sql`），要求 PostgreSQL 16 启用 `vector` 与 `pg_search`（Compose/CI/Benchmarks 锁定 `paradedb/paradedb:v0.26.8-pg16`），以 [数据库设计](03-database-design.md) 和实际启动检查为准。最近明确记录的业务库升级仍为2026-10-20执行034–047；本机 OrbStack 开发库已通过备份恢复升级至 ParadeDB 并完成 050，其他环境仍需单独升级与核实。
 - 远端修复已将server默认/production启动改为只读EnsureSchema，开发库需显式启用AutoMigrate；完整迁移与启动断言已在一次性PostgreSQL通过，业务部署仍需单独核实。
 - 继续保持单个backend/文档worker，任务租约与fencing按用户决定暂缓；MinIO共享存储不等于允许多实例。
 - 统一Embedding模型与维度；切模型/维度前检查来源、修改schema并按需重建。历史未知来源、旧PDF摘要不自动回填。

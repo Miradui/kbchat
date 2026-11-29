@@ -142,7 +142,7 @@ export function RetrievalTestPanel({ knowledgeBase }: { knowledgeBase: Knowledge
                     <strong>{result.filename}</strong>
                     <span>
                       相关度 {formatScore(result.vectorScore)}
-                      {result.keywordScore != null ? ` · 关键词 ${formatScore(result.keywordScore)}` : ''}
+                      {result.keywordScore != null ? ` · BM25 ${formatScore(result.keywordScore)}` : ''}
                       {' '}· 精排 {formatNullableScore(result.rerankScore)}
                     </span>
                   </header>
@@ -196,7 +196,7 @@ function DebugPanel({ debug }: { debug: KnowledgeBaseSearchDebug }) {
           {debug.keywordStage.status === 'disabled' ? (
             <p className="ui-field__hint">该知识库未启用关键词召回</p>
           ) : debug.keywordStage.status === 'failed' ? (
-            <p className="ui-field__hint">关键词召回执行失败，本次已按纯向量召回返回；请检查迁移 024 与关键词索引</p>
+            <p className="ui-field__hint">关键词召回执行失败，本次已按纯向量召回返回；请检查迁移 050 与 BM25 关键词索引</p>
           ) : debug.keywordStage.items.length === 0 ? (
             <p className="ui-field__hint">没有片段命中查询词元</p>
           ) : (
@@ -204,7 +204,7 @@ function DebugPanel({ debug }: { debug: KnowledgeBaseSearchDebug }) {
               {debug.keywordStage.items.map((item) => (
                 <li key={item.chunkId}>
                   <strong>#{item.rank} {item.filename}</strong>
-                  <span>关键词分 {formatScore(item.keywordScore)}{item.pageNumber !== null ? ` · 第 ${item.pageNumber} 页` : ''}</span>
+                  <span>BM25 分 {formatScore(item.keywordScore)}{item.pageNumber !== null ? ` · 第 ${item.pageNumber} 页` : ''}</span>
                   <p>{item.content}</p>
                 </li>
               ))}
@@ -263,7 +263,7 @@ function DebugPanel({ debug }: { debug: KnowledgeBaseSearchDebug }) {
                   <strong>#{item.rank}</strong>
                   <span>
                     向量 {formatScore(item.vectorScore)}
-                    {item.keywordScore != null ? ` · 关键词 ${formatScore(item.keywordScore)}` : ''}
+                    {item.keywordScore != null ? ` · BM25 ${formatScore(item.keywordScore)}` : ''}
                     {item.fusionScore != null ? ` · 融合 ${formatScore(item.fusionScore)}` : ''}
                     {' '}· 精排 {item.rerankScore === null ? '无' : formatScore(item.rerankScore)}
                     {item.pageNumber !== null ? ` · 第 ${item.pageNumber} 页` : ''}

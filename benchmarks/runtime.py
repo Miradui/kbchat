@@ -118,10 +118,10 @@ def compose_spec(root, project, token, model_config, password, redis_password, j
     environment = {key: value.replace("$", "$$") for key, value in environment.items()}
     labels = {LABEL: token}
     services = {
-        "postgres": {"image": "pgvector/pgvector:pg16", "labels": labels,
+        "postgres": {"image": "paradedb/paradedb:v0.26.8-pg16", "labels": labels,
                      "environment": {"POSTGRES_USER": "benchmark", "POSTGRES_DB": "benchmark", "POSTGRES_PASSWORD": password},
                      "volumes": ["postgres_data:/var/lib/postgresql/data"],
-                     "healthcheck": {"test": ["CMD", "pg_isready", "-U", "benchmark", "-d", "benchmark"], "interval": "1s", "timeout": "3s", "retries": 60}},
+                     "healthcheck": {"test": ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "benchmark", "-d", "benchmark"], "interval": "1s", "timeout": "3s", "retries": 60}},
         "redis": {"image": "redis:7-alpine", "labels": labels, "environment": {"REDIS_PASSWORD": redis_password},
                   "volumes": ["redis_data:/data"],
                   "command": ["sh", "-c", 'exec redis-server --requirepass "$$REDIS_PASSWORD"'],
@@ -266,8 +266,8 @@ class Runtime:
             if found != self.m["runId"] + ":" + identity:
                 raise BenchError("Database initialization marker belongs to different inputs")
             return
-        if self.sql("SELECT count(*) FROM pg_tables WHERE schemaname='public';") != "0":
-            raise BenchError("Initialization requires a completely empty public schema")
+        if self.sql("SELECT count(*) FROM pg_tables t WHERE t.schemaname='public' AND NOT EXISTS (SELECT 1 FROM pg_depend d JOIN pg_class c ON c.oid = d.objid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = t.schemaname AND c.relname = t.tablename AND d.deptype = 'e');") != "0":
+            raise BenchError("Initialization requires an empty public schema without application tables")
         dimension = int(self.m["models"]["EMBEDDING_DIMENSION"])
         # All empty-fixture migrations, dimension setup and marker are committed
         # together. A lost commit response is resolved by the marker on resume.

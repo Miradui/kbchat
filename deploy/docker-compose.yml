@@ -51,7 +51,7 @@ services:
       - prometheus
 
   postgres:
-    image: pgvector/pgvector:pg16
+    image: paradedb/paradedb:v0.26.8-pg16
     container_name: rag-postgres
     environment:
       POSTGRES_DB: rag
@@ -62,7 +62,7 @@ services:
     volumes:
       - rag_postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U rag -d rag"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U rag -d rag"]
       interval: 10s
       timeout: 5s
       retries: 5

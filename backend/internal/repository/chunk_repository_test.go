@@ -162,9 +162,8 @@ func TestChunkRepositorySearchByKeywordScopesToPublishedChunksOfKnowledgeBase(t 
 		"documents.deleted_at is null",
 		"documents.knowledge_base_id",
 		"document_chunks.knowledge_base_id",
-		"search_vector @@",
-		"ts_rank_cd(",
-		"'错误' | '误码' | 'e-4021' | 'e' | '4021'",
+		"document_chunks.content |||",
+		"pdb.score(document_chunks.id) as keyword_score",
 		"order by keyword_score desc, document_chunks.id asc",
 		"document_chunks.metadata as metadata",
 	} {
@@ -172,8 +171,10 @@ func TestChunkRepositorySearchByKeywordScopesToPublishedChunksOfKnowledgeBase(t 
 			t.Fatalf("expected keyword query to contain %q, got %q", want, trace.query)
 		}
 	}
-	if strings.Contains(query, "documents.status") {
-		t.Fatalf("expected published chunks to remain searchable across document processing states, got %q", trace.query)
+	for _, unexpected := range []string{"documents.status", "ts_rank_cd", "search_vector @@"} {
+		if strings.Contains(query, unexpected) {
+			t.Fatalf("expected keyword query not to contain %q, got %q", unexpected, trace.query)
+		}
 	}
 }
 

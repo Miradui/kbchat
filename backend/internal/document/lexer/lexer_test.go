@@ -146,3 +146,21 @@ func TestIndexAndQueryTokensAgree(t *testing.T) {
 		}
 	}
 }
+
+func TestBM25QueryStripsPunctuationAndPreservesCJKAndCodes(t *testing.T) {
+	cases := map[string]string{
+		"退款接口返回错误码 E-4021 时，需要检查 v1.2.3 与 bge_m3 配置！": "退款接口返回错误码 e-4021 时 需要检查 v1.2.3 与 bge_m3 配置",
+		"Kubernetes 中 Pod 出现 CrashLoopBackOff 怎么排查？":    "kubernetes 中 pod 出现 crashloopbackoff 怎么排查",
+		"报错E4021怎么办？":            "报错 e4021 怎么办",
+		"abc. -def x.y.":         "abc def x.y",
+		"。。。!@#()\":\\*+-   ":    "",
+		"":                       "",
+		"--- ... ___":            "",
+		strings.Repeat("a", maxTokenBytes+1) + " 退款": "退款",
+	}
+	for input, want := range cases {
+		if got := BM25Query(input); got != want {
+			t.Errorf("BM25Query(%q) = %q, want %q", input, got, want)
+		}
+	}
+}

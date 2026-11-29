@@ -44,6 +44,15 @@ type ChunkRepository struct {
 	pgvectorMu     sync.Mutex
 	pgvectorLoaded bool
 	pgvector       PgvectorInfo
+
+	pgsearchMu     sync.Mutex
+	pgsearchLoaded bool
+	pgsearch       PgSearchInfo
+}
+
+// PgSearchInfo describes the pg_search extension installed in PostgreSQL.
+type PgSearchInfo struct {
+	Version string
 }
 
 // PgvectorInfo describes the vector extension the repository is talking to.
@@ -490,24 +499,80 @@ func searchByVector(db *gorm.DB, kbID uuid.UUID, vector []float32, limit int) ([
 	return results, err
 }
 
-// SearchByKeyword returns the published chunks whose search_vector matches any
-// lexeme of query, best ts_rank_cd first. The query is tokenized with the same
-// lexer that indexed the chunks. A query with no lexemes (punctuation only)
-// matches nothing rather than erroring. KeywordScore is ts_rank_cd with
-// normalization 32, i.e. rank/(rank+1), so it lies in [0, 1); VectorScore is
-// left at zero because no vector distance was computed here.
+// PgSearch reports the installed pg_search extension version, read once per
+// repository. Failed lookups are not cached so transient errors at startup
+// do not stick for the life of the process.
+func (r *ChunkRepository) PgSearch(ctx context.Context) PgSearchInfo {
+	r.pgsearchMu.Lock()
+	defer r.pgsearchMu.Unlock()
+	if r.pgsearchLoaded {
+		return r.pgsearch
+	}
+	db := r.db.WithContext(ctx)
+	if db.Dialector.Name() != "postgres" {
+		r.pgsearchLoaded = true
+		return r.pgsearch
+	}
+	var versions []string
+	if err := db.Raw("SELECT extversion FROM pg_extension WHERE extname = 'pg_search'").Scan(&versions).Error; err != nil {
+		return PgSearchInfo{}
+	}
+	if len(versions) > 0 {
+		r.pgsearch = PgSearchInfo{Version: versions[0]}
+	}
+	r.pgsearchLoaded = true
+	return r.pgsearch
+}
+
+// SearchByKeyword returns the published chunks matching query under ParadeDB's
+// BM25 index (`idx_chunks_content_bm25`), ranked by raw non-negative BM25
+// score (`pdb.score(document_chunks.id)`). The query is sanitized with
+// lexer.BM25Query so punctuation-only input returns empty without hitting DB.
+// VectorScore is left at zero because no vector distance was computed here.
 func (r *ChunkRepository) SearchByKeyword(ctx context.Context, kbID uuid.UUID, query string, limit int) ([]SearchResult, error) {
+	return r.SearchByKeywordAcrossKBs(ctx, []uuid.UUID{kbID}, query, limit)
+}
+
+// SearchByKeywordAcrossKBs executes a single BM25 query across one or more
+// already-authorized knowledge bases so automatic retrieval shares one corpus
+// IDF scale and avoids N per-library keyword queries.
+func (r *ChunkRepository) SearchByKeywordAcrossKBs(ctx context.Context, kbIDs []uuid.UUID, query string, limit int) ([]SearchResult, error) {
+	if len(kbIDs) == 0 {
+		return []SearchResult{}, nil
+	}
 	if limit <= 0 {
 		limit = 30
 	}
-	tsquery := lexer.TSQuery(lexer.Tokenize(query))
-	if tsquery == "" {
+	bm25Query := lexer.BM25Query(query)
+	if bm25Query == "" {
 		return []SearchResult{}, nil
 	}
 
+	db := r.db.WithContext(ctx)
+	if db.Dialector.Name() != "postgres" {
+		return searchByKeyword(db, kbIDs, bm25Query, limit)
+	}
+
 	var results []SearchResult
-	err := publishedChunks(r.db.WithContext(ctx), kbID).
+	err := db.Transaction(func(tx *gorm.DB) error {
+		// Joining document_chunks with documents/knowledge_bases (which have no
+		// ParadeDB index) emits a JoinScan warning on every query unless silenced
+		// for this transaction.
+		if err := tx.Exec("SET LOCAL paradedb.planner_warnings = 'Off'").Error; err != nil {
+			return err
+		}
+		var err error
+		results, err = searchByKeyword(tx, kbIDs, bm25Query, limit)
+		return err
+	})
+	return results, err
+}
+
+func searchByKeyword(db *gorm.DB, kbIDs []uuid.UUID, bm25Query string, limit int) ([]SearchResult, error) {
+	var results []SearchResult
+	err := publishedChunksForKBs(db, kbIDs).
 		Select(`
+			document_chunks.knowledge_base_id AS knowledge_base_id,
 			document_chunks.id AS chunk_id,
 			document_chunks.document_id AS document_id,
 			documents.filename AS filename,
@@ -515,9 +580,9 @@ func (r *ChunkRepository) SearchByKeyword(ctx context.Context, kbID uuid.UUID, q
 			document_chunks.page_number AS page_number,
 			document_chunks.metadata AS metadata,
 			0 AS vector_score,
-			ts_rank_cd(document_chunks.search_vector, ?::tsquery, 32) AS keyword_score
-		`, tsquery).
-		Where("document_chunks.search_vector @@ ?::tsquery", tsquery).
+			pdb.score(document_chunks.id) AS keyword_score
+		`).
+		Where("document_chunks.content ||| ?", bm25Query).
 		Order(clause.OrderBy{Expression: clause.Expr{SQL: "keyword_score DESC, document_chunks.id ASC"}}).
 		Limit(limit).
 		Scan(&results).Error
@@ -529,12 +594,22 @@ func (r *ChunkRepository) SearchByKeyword(ctx context.Context, kbID uuid.UUID, q
 // documents.status, so the previous snapshot stays searchable while a document
 // is being reprocessed.
 func publishedChunks(db *gorm.DB, kbID uuid.UUID) *gorm.DB {
-	return applyDocumentSearchScope(db).
+	return publishedChunksForKBs(db, []uuid.UUID{kbID})
+}
+
+func publishedChunksForKBs(db *gorm.DB, kbIDs []uuid.UUID) *gorm.DB {
+	query := applyDocumentSearchScope(db).
 		Table("document_chunks").
 		Joins("JOIN documents ON documents.id = document_chunks.document_id").
 		Joins("JOIN knowledge_bases ON knowledge_bases.id = documents.knowledge_base_id").
-		Where("document_chunks.knowledge_base_id = ?", kbID).
-		Where("documents.knowledge_base_id = ?", kbID).
 		Where("documents.deleted_at IS NULL").
 		Where("knowledge_bases.deleted_at IS NULL")
+	if len(kbIDs) == 1 {
+		return query.
+			Where("document_chunks.knowledge_base_id = ?", kbIDs[0]).
+			Where("documents.knowledge_base_id = ?", kbIDs[0])
+	}
+	return query.
+		Where("document_chunks.knowledge_base_id IN ?", kbIDs).
+		Where("documents.knowledge_base_id = document_chunks.knowledge_base_id")
 }

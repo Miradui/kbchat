@@ -1,7 +1,7 @@
 # Single backend/worker. Explicit migrations; never scale backend or overlap upgrades.
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    image: paradedb/paradedb:v0.26.8-pg16
     restart: unless-stopped
     environment:
       POSTGRES_DB: kbchat
@@ -10,7 +10,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: [CMD-SHELL, 'pg_isready -U kbchat -d kbchat']
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U kbchat -d kbchat']
       interval: 5s
       timeout: 5s
       retries: 12

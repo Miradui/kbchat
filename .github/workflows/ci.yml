@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: paradedb/paradedb:v0.26.8-pg16
         env:
           POSTGRES_DB: rag_ci
           POSTGRES_USER: rag_ci
@@ -65,7 +65,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U rag_ci -d rag_ci"
+          --health-cmd "pg_isready -h 127.0.0.1 -U rag_ci -d rag_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -86,7 +86,7 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Initialize PostgreSQL test extension
-        run: psql "$RAG_TEST_POSTGRES_DSN" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS vector'
+        run: psql "$RAG_TEST_POSTGRES_DSN" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS vector' -c 'CREATE EXTENSION IF NOT EXISTS pg_search'
       - name: Test
         run: go test ./...
       - name: Build

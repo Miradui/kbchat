@@ -146,7 +146,7 @@ embedding
 searchVector
 ```
 
-`searchVector` 是 `content`（含切片阶段加入的标题前缀）经 `internal/document/lexer` 分词后的 tsvector 字面量，与 `embedding` 在同一发布事务中写入；分词规则见“混合召回与融合”。
+`searchVector` 仍保留作为过渡期兼容字段写入 `document_chunks`；关键词召回主索引已由迁移 050 切换为直接索引 `content` 的 ParadeDB BM25（`idx_chunks_content_bm25`），详见“混合召回与融合”。
 
 metadata 至少包含：
 
@@ -234,19 +234,17 @@ Redis 命令默认总等待预算200ms，禁用自动重试；连接/超时失�
 
 纯向量召回对型号、错误码、专有名词等精确词元的召回不稳定，关键词召回用来补上这一类漏召。两路召回都限定在当前知识库的已发布 chunks 内，并遵守相同的软删除与所有权约束。
 
-### 分词
+### 分词与查询清洗
 
-索引和查询共用 `backend/internal/document/lexer.Tokenize`，PostgreSQL 自带的文本解析器不参与，避免它把连字符编码、版本号或 CJK 连续串按不同规则再次拆分：
+1. **索引侧（ParadeDB Jieba）**：迁移 050 在 `document_chunks` 上建立 `idx_chunks_content_bm25`（`USING paradedb (id, knowledge_base_id, document_id, (content::pdb.jieba('trim=true', 'search_mode=true', 'remove_long=64')))`），直接对 `content` 使用内置中文 Jieba 检索模式分词（去掉纯空白词元，丢弃超过 64 字节的超长词元），并将 `id`、`knowledge_base_id`、`document_id` 纳入索引。
+2. **查询侧（`lexer.BM25Query`）**：`pdb.jieba` 仍会把标点符号保留为词元；为避免纯标点或带标点的问句触发标点噪声匹配，查询文本必须先经过 `backend/internal/document/lexer.BM25Query` 清洗——连续 CJK 字符段完整保留交给 Jieba 切词，拉丁字母/数字及内部连接符（`-`、`_`、`.`，去掉末尾连接符、丢弃超过 64 字节的串）统一小写并保留，其余标点、符号和空白仅作分隔符。若清洗后为空字符串，关键词阶段直接返回空，不查询数据库。
+3. 过渡期内，原有 `lexer.Tokenize` 与 `document_chunks.search_vector` 写入保持不变以兼容回退。
 
-1. 字母、数字统一小写。ASCII/拉丁字母与数字由 `-`、`_`、`.` 连接的串作为一个词元（`e-4021`、`v1.2.3`、`bge_m3`），同时也拆出各部分（`e`、`4021`），任一写法都能命中；结尾的连接符会去掉（`abc.` 索引为 `abc`）。
-2. 汉字、日文假名、韩文按字二元组（bigram）切分：`企业知识库` -> `企业 业知 知识 识库`；单个 CJK 字符单独成词。
-3. 其余空白、标点、符号只作分隔。超过 64 字节的词元（base64、长 hash、无分隔 URL）直接丢弃，避免膨胀索引。
+### 关键词召回（BM25）
 
-索引侧把词元按出现顺序渲染为带位置的 tsvector 字面量（`'知识':1 '识库':2`），以 `::tsvector` 写入 `document_chunks.search_vector`。查询侧把去重后的词元用 `|` 连接为 tsquery 字面量（`'知识' | '识库'`），以 `::tsquery` 参与 `@@` 匹配；查询没有产生任何词元时关键词阶段直接返回空，不查询数据库。
+`SELECT ... pdb.score(document_chunks.id) AS keyword_score ... WHERE document_chunks.content ||| ? ORDER BY keyword_score DESC, document_chunks.id ASC LIMIT vectorTopN`（在 PostgreSQL 查询事务内 `SET LOCAL paradedb.planner_warnings = 'Off'`）。`keywordScore` 直接返回 ParadeDB 计算的**原始非负 BM25 分**（无 `[0, 1)` 上界）；`vectorScore` 为 0，表示该阶段没有计算向量距离。
 
-### 关键词召回
-
-`SELECT ... ts_rank_cd(search_vector, query, 32) AS keyword_score WHERE search_vector @@ query ORDER BY keyword_score DESC, id ASC LIMIT vectorTopN`。归一化参数 32 使 `keywordScore` 落在 [0, 1)。返回结果的 `vectorScore` 为 0，表示该阶段没有计算向量距离。
+自动多库检索下，使用 `SearchByKeywordAcrossKBs` 将全部已鉴权的可访问 `knowledge_base_id` 合并为单条跨库 BM25 查询（`knowledge_base_id IN (...)`），所有库共享同一全局语料 IDF 尺度并避免逐库多次查询；手动多库仍保持每库召回、库内 RRF 后轮流合并的预算公平规则。
 
 ### RRF 融合
 
@@ -270,7 +268,7 @@ fusionScore = Σ 1 / (k + rank_i)    其中 rank_i 为该 chunk 在第 i 路中�
 
 ### 关键词阶段失败
 
-关键词召回是向量召回的补充而不是前提。`SearchByKeyword` 报错（GIN 索引损坏、`search_vector` 列缺失等）时检索不返回 500，而是记录 warning 与 `keyword` 故障计数，按纯向量列表继续：融合阶段跳过、阈值按 `vectorScore` 过滤，与关闭关键词召回时完全一致。debug payload 的 `keywordStage.status` 为 `failed`。启动时若 `document_chunks.search_vector` 缺失会直接报错提示执行迁移 024，因此该降级只覆盖运行期故障。
+关键词召回是向量召回的补充而不是前提。`SearchByKeyword` / `SearchByKeywordAcrossKBs` 报错（BM25 索引损坏、`pg_search` 异常等）时检索不返回 500，而是记录 warning 与 `keyword` 故障计数，按纯向量列表继续：融合阶段跳过、阈值按 `vectorScore` 过滤，与关闭关键词召回时完全一致。debug payload 的 `keywordStage.status` 为 `failed`。启动时若 `pg_search` 扩展或 `idx_chunks_content_bm25` 索引缺失会直接报错提示执行迁移 050，因此该降级只覆盖运行期故障。
 
 ## pgvector 查询约束
 
@@ -339,7 +337,7 @@ Content-Type: application/json
 
 ### 自动检索（迁移 031）
 
-新会话默认自动模式，无需用户选库。每轮重新读取当前可访问库（owner 或具备 chat.use 的成员，未删除），逐库再次鉴权后只向量化问题一次。各库分别召回向量与关键词，向量候选跨库按相似度排序取全局 TopN，关键词候选按原始关键词分数排序取全局 TopN，再执行一次全局 RRF、统一 Rerank、阈值和 TopK。进入 Rerank 的总候选不超过系统 vectorTopN，库数量不会抬高模型输入上限；不按库名猜测路由，不截取前五个库。任一关键词失败则全体回退到全局向量候选，避免分数尺度混用。
+新会话默认自动模式，无需用户选库。每轮重新读取当前可访问库（owner 或具备 chat.use 的成员，未删除），逐库再次鉴权后只向量化问题一次。向量候选逐库召回并按相似度排序取全局 TopN；关键词召回通过 `SearchByKeywordAcrossKBs` 在单个跨库 BM25 查询中按全局 IDF 与原始 BM25 分数排序取全局 TopN，再执行一次全局 RRF、统一 Rerank、阈值和 TopK。进入 Rerank 的总候选不超过系统 vectorTopN，库数量不会抬高模型输入上限；不按库名猜测路由，不截取前五个库。关键词失败则全体回退到全局向量候选。
 
 自动模式采用内容检索选择来源库；后续问题可命中不同库，新增授权库从下一轮加入，失去权限但从未成为历史依赖的库被排除。来源库进入 Prompt 前保守登记为会话依赖；首选库和历次来源的撤权/删除仍使整段会话不可访问，防止借动态换库读取旧内容。幂等重试回放已保存结果，不重新选库；编辑和重生成重新检索。
 
@@ -564,5 +562,5 @@ Rerank 错误继续遵循 strict/fallback 配置，降级时保留原有 `rerank
 4. 不要在模型失败时伪造回答。
 5. Rerank 失败默认返回 `RERANK_FAILED`；只有配置 `RERANK_FAILURE_MODE=fallback` 时才允许降级为 vector topK，并必须显式标记 fallback。
 6. 不要把完整无限历史直接塞进 Prompt；必须受 `CHAT_HISTORY_LIMIT` 控制。
-7. 索引与查询必须使用同一个 `lexer.Tokenize`；修改分词规则后必须重跑 `reindex-keywords`，不得让新查询词元与旧索引词元不一致。
+7. BM25 关键词查询文本必须先经过 `lexer.BM25Query` 清洗标点与超长词元后再调用 ParadeDB `|||`，防止标点噪声命中。
 8. 常识与知识的边界由意图分类模型给出。不要在服务端按关键词、句式或长度二次判定，也不要在分类失败时默认放行：解析失败按 `knowledge_base` 处理，让资料不足的口径来解释，而不是让模型猜。

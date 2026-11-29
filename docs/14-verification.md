@@ -591,3 +591,17 @@ Modern Web Guidance使用`forms`与`accessibility`：表单校验遵循“move f
 - `DocumentsPage-*.js`：`46,869 B` → `48,556 B`（`gzip 16.45 kB`）；`index-*.css`：`127,762 B` → `127,821 B`（`gzip 21.21 kB`）。
 
 未验证边界：前端 HTTP/SSE 均为 Vitest/jsdom 隔离夹具；真实 Docker/Nginx 容器内的实际响应压缩、`gzip off;` 流式传输与 `/pdfjs/` 缓存响应头未做实测；1920×1080 真实浏览器交互、真实后端/数据库/模型与远端 CI 均未运行。
+
+### FEAT-BM25-001：ParadeDB BM25 关键词检索升级（2026-11-27）
+
+任务：Implementation / Infrastructure（L3，涉及数据库扩展、镜像、SQL 迁移、检索排序与本机开发环境切换）。
+
+- **变更范围**：
+  - 镜像与环境锁定为 `paradedb/paradedb:v0.26.8-pg16`（`deploy/docker-compose.yml`、`deploy/compose.production.yml`、`.github/workflows/ci.yml`、`benchmarks/runtime.py`），并将 `pg_isready` 加上 `-h 127.0.0.1`、`benchmarks/runtime.py` 空库校验排除扩展自带表（`deptype = 'e'`，如 `spatial_ref_sys`）。
+  - 新增 `backend/migrations/050_paradedb_bm25.sql` 与 `database.go` 启动校验（校验 `pg_search` 扩展与 `idx_chunks_content_bm25`）；新增 `lexer.BM25Query` 剥离标点/符号噪音；改造 `ChunkRepository.SearchByKeyword` 与跨库 `SearchByKeywordAcrossKBs`（返回原始非负 BM25 分并在 PostgreSQL 事务内设置 `SET LOCAL paradedb.planner_warnings = 'Off'`），接入 `multi_recall.go` 自动模式、`cmd/doctor/main.go` `PgSearch` 探测及前端 `RetrievalTestPanel.tsx` `BM25` 标签。
+- **验证结果**：
+  - 后端（连接一次性 `paradedb/paradedb:v0.26.8-pg16` 容器，`RAG_TEST_POSTGRES_DSN`）：`go vet ./...`、`go test ./...`（全包通过，含 `database` 050 幂等/缺失拒绝测试及 `repository` IDF/长度归一化/软删不截断/纯标点/跨库/版本策略/工作流迁移集成测试）、`go build ./...` 全部退出码 `0`。
+  - Benchmarks：`python3 -m unittest discover -s benchmarks/tests -v`（63 tests OK）及 `python3 -m benchmarks smoke --run output/benchmarks/smoke-bm25-003`（8 cohorts, 0 failures）通过，临时 smoke 目录已清理。
+  - 前端（Node `v26.13.1`，测试子进程设置 `NODE_OPTIONS='--no-experimental-webstorage'`）：`npm run lint`（0 警告）、`npm run typecheck:test`、`npm run build`（12 路由分包校验通过）、受影响单测 `RetrievalPanels.test.tsx` 与 `DocumentImportProvider.test.tsx`（22 tests）均通过。注：并发跑全套 119 文件时，`DocumentImportProvider.test.tsx:255` 在第 255 行偶发因前序测试遗留 `body` `inert=""` 失败（单跑稳定通过；本次未修改该模块）。
+  - 本机 OrbStack 升级：备份原库至 `output/local-env/backups/pre-paradedb-20261127.dump`（276K），先在一次性容器预演 `pg_restore` 与 `050_paradedb_bm25.sql` 通过，随后切换 `rag-postgres` 至 `paradedb/paradedb:v0.26.8-pg16` 并恢复验证 6 张业务表行数（2/4/6/33/6/23）及 `vector(1024)` 一致；重建 `backend/bin/rag-*` 后 `./backend/bin/rag-doctor` 确认 `vector 0.8.6` + `pg_search 0.26.8` + `1024` 维。
+- **未验证边界**：远端 CI、生产服务器部署、1920×1080 真实浏览器检查，以及新 BM25 引擎下的 48/200 题真实模型质量与时延 A/B 评测未运行。

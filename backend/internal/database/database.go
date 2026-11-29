@@ -87,12 +87,22 @@ func AutoMigrate(ctx context.Context, db *gorm.DB) error {
 	if err := db.WithContext(ctx).Exec("CREATE EXTENSION IF NOT EXISTS vector").Error; err != nil {
 		return err
 	}
+	if db.Dialector.Name() == "postgres" {
+		if err := db.WithContext(ctx).Exec("CREATE EXTENSION IF NOT EXISTS pg_search").Error; err != nil {
+			return err
+		}
+	}
 
 	for _, item := range autoMigrateModels() {
 		if !db.WithContext(ctx).Migrator().HasTable(item) {
 			if err := db.WithContext(ctx).Migrator().CreateTable(item); err != nil {
 				return err
 			}
+		}
+	}
+	if db.Dialector.Name() == "postgres" {
+		if err := db.WithContext(ctx).Exec(`CREATE INDEX IF NOT EXISTS idx_chunks_content_bm25 ON document_chunks USING paradedb (id, knowledge_base_id, document_id, (content::pdb.jieba('trim=true', 'search_mode=true', 'remove_long=64')))`).Error; err != nil {
+			return err
 		}
 	}
 
@@ -192,6 +202,20 @@ func validateSchema(ctx context.Context, db *gorm.DB) error {
 		}
 		if !migrator.HasTable(&model.ChatBookmark{}) {
 			return fmt.Errorf("database schema incompatible: missing chat_bookmarks; apply migration 034_chat_bookmarks.sql")
+		}
+		var pgSearchVersions []string
+		if err := db.WithContext(ctx).Raw("SELECT extversion FROM pg_extension WHERE extname = 'pg_search'").Scan(&pgSearchVersions).Error; err != nil {
+			return fmt.Errorf("check pg_search extension: %w", err)
+		}
+		if len(pgSearchVersions) == 0 {
+			return fmt.Errorf("database schema incompatible: missing pg_search extension; use paradedb/paradedb:v0.26.8-pg16 and apply migration 050_paradedb_bm25.sql")
+		}
+		var bm25IndexCount int64
+		if err := db.WithContext(ctx).Raw(`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'document_chunks' AND indexname = 'idx_chunks_content_bm25'`).Scan(&bm25IndexCount).Error; err != nil {
+			return fmt.Errorf("check idx_chunks_content_bm25 index: %w", err)
+		}
+		if bm25IndexCount == 0 {
+			return fmt.Errorf("database schema incompatible: missing idx_chunks_content_bm25 index; apply migration 050_paradedb_bm25.sql")
 		}
 		var errorConstraint string
 		if err := db.WithContext(ctx).Raw(`SELECT pg_get_constraintdef(oid) FROM pg_constraint

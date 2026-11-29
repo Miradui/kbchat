@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -61,5 +62,80 @@ func TestAutomaticSingleLibraryUsesSystemDefaults(t *testing.T) {
 	res, err := s.SearchAutomatic(context.Background(), owner, []uuid.UUID{id}, dto.SearchRequest{Query: "q"})
 	if err != nil || len(res.Items) != 2 {
 		t.Fatalf("inherited per-library settings: %+v %v", res, err)
+	}
+}
+
+type crossKBAutomaticChunks struct {
+	multiChunks
+	crossResults []repository.SearchResult
+	crossErr     error
+	crossCalls   int
+	perBaseCalls int
+}
+
+func (c *crossKBAutomaticChunks) SearchByKeyword(ctx context.Context, id uuid.UUID, q string, n int) ([]repository.SearchResult, error) {
+	c.perBaseCalls++
+	return c.multiChunks.SearchByKeyword(ctx, id, q, n)
+}
+
+func (c *crossKBAutomaticChunks) SearchByKeywordAcrossKBs(_ context.Context, _ []uuid.UUID, _ string, _ int) ([]repository.SearchResult, error) {
+	c.crossCalls++
+	if c.crossErr != nil {
+		return nil, c.crossErr
+	}
+	return c.crossResults, nil
+}
+
+func TestAutomaticRecallUsesSingleCrossKBKeywordQueryAndFallsBackOnError(t *testing.T) {
+	owner := uuid.New()
+	kbA, kbB := uuid.New(), uuid.New()
+	vecChunk := searchResult(uuid.New(), .85)
+	kwChunk := searchResult(uuid.New(), 0)
+	kwScore := 4.25
+	kwChunk.KeywordScore = &kwScore
+	kwChunk.KnowledgeBaseID = kbB
+
+	bases := multiBases{
+		kbA: {ID: kbA, OwnerID: owner, Name: "库A"},
+		kbB: {ID: kbB, OwnerID: owner, Name: "库B"},
+	}
+	store := &crossKBAutomaticChunks{
+		multiChunks: multiChunks{
+			kbA: {candidates: []repository.SearchResult{vecChunk}},
+			kbB: {},
+		},
+		crossResults: []repository.SearchResult{kwChunk},
+	}
+	s := NewService(config.Config{VectorTopN: 5, RerankTopK: 5, ScoreThreshold: .3, KeywordSearchEnabled: true}, store, bases, &countingEmbedding{}, nil)
+	res, err := s.SearchAutomatic(context.Background(), owner, []uuid.UUID{kbA, kbB}, dto.SearchRequest{Query: "E-4021", Debug: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.crossCalls != 1 || store.perBaseCalls != 0 {
+		t.Fatalf("expected 1 cross-KB keyword query and 0 per-base keyword queries, got cross=%d perBase=%d", store.crossCalls, store.perBaseCalls)
+	}
+	if res.Debug.KeywordStage.Status != "completed" || len(res.Debug.KeywordStage.Items) != 1 || res.Debug.KeywordStage.Items[0].KeywordScore != 4.25 {
+		t.Fatalf("unexpected keyword debug stage: %+v", res.Debug.KeywordStage)
+	}
+	var foundB bool
+	for _, item := range res.Items {
+		if item.ChunkID == kwChunk.ChunkID.String() {
+			foundB = item.KnowledgeBaseName == "库B" && item.KeywordScore != nil && *item.KeywordScore == 4.25
+		}
+	}
+	if !foundB {
+		t.Fatalf("expected cross-KB keyword hit with KnowledgeBaseName populated, got %+v", res.Items)
+	}
+
+	store.crossErr = errors.New("bm25 unavailable")
+	fallbackRes, err := s.SearchAutomatic(context.Background(), owner, []uuid.UUID{kbA, kbB}, dto.SearchRequest{Query: "E-4021", Debug: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fallbackRes.Debug.KeywordStage.Status != "failed" || fallbackRes.Debug.FusionStage.Status != "skipped" {
+		t.Fatalf("expected fallback to vector-only on cross-KB keyword failure, got %+v", fallbackRes.Debug)
+	}
+	if len(fallbackRes.Items) != 1 || fallbackRes.Items[0].ChunkID != vecChunk.ChunkID.String() {
+		t.Fatalf("expected vector-only fallback items, got %+v", fallbackRes.Items)
 	}
 }

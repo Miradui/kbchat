@@ -47,6 +47,17 @@ func TestPostgresMigrationsSatisfyStartupSchema(t *testing.T) {
 	if err := EnsureSchema(ctx, db); err != nil {
 		t.Fatalf("restored migration rejected: %v", err)
 	}
+	if err := db.Exec("DROP INDEX idx_chunks_content_bm25").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureSchema(ctx, db); err == nil || !strings.Contains(err.Error(), "050_paradedb_bm25.sql") {
+		t.Fatalf("expected missing BM25 index to reject startup, got %v", err)
+	}
+	executeTestMigration(t, db, "050_paradedb_bm25.sql")
+	executeTestMigration(t, db, "050_paradedb_bm25.sql")
+	if err := EnsureSchema(ctx, db); err != nil {
+		t.Fatalf("repeated BM25 migration rejected: %v", err)
+	}
 	if err := db.Exec("ALTER TABLE documents DROP CONSTRAINT documents_status_check").Error; err != nil {
 		t.Fatal(err)
 	}

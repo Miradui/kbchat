@@ -38,7 +38,7 @@ Docker完整单实例部署使用 [compose.production.yml](../deploy/compose.pro
 | Go | 1.25，与 `backend/go.mod` 一致 |
 | Node.js | 22.12或更高的受支持版本；CI使用Node 22 |
 | Docker | Docker Engine 26+ 与 Compose 2.24.4+ |
-| PostgreSQL | PostgreSQL 15 或 16，安装 pgvector 扩展：HNSW 需要 ≥ 0.5.0，建议 ≥ 0.8.0（支持迭代索引扫描）。低于 0.8.0 时服务仍能返回完整结果，但依赖精确检索回退，知识库较大时检索变慢；`go run ./cmd/doctor` 与诊断页会显示版本。自建或托管数据库须自行核对版本，Compose 镜像 `pgvector/pgvector:pg16` 随拉取时间变化 |
+| PostgreSQL | PostgreSQL 16（需启用 `pgvector` ≥ 0.5.0、建议 ≥ 0.8.0 以支持 HNSW 迭代索引扫描，以及 ParadeDB `pg_search` 扩展并在 `shared_preload_libraries` 加载 `pg_search`）。仓库 Compose、CI 与基准环境统一锁定 `paradedb/paradedb:v0.26.8-pg16`（内置 `vector 0.8.6` 与 `pg_search 0.26.8`）；`rag-doctor` 与诊断页会显示扩展版本 |
 | Redis | Redis 7 |
 | Web Server | Nginx 1.24+ |
 
@@ -110,6 +110,7 @@ sudo chmod 0640 /etc/rag/rag.env
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_search;
 ```
 
 ### 5.2 使用仓库 Compose
@@ -277,6 +278,12 @@ cd /opt/rag/app/backend
 ```
 
 024 为 `document_chunks` 增加 `search_vector tsvector` 列与 GIN 索引，并用 HNSW 索引替换 ivfflat 向量索引，可重复执行。构建 HNSW 索引会读取整张表，`-timeout` 应按数据量放宽（默认 30 秒只适合空库或小库），并可为会话提高 `maintenance_work_mem`。迁移完成后 `rag-reindex-keywords` 按主键分批回填已有 chunk 的关键词索引，每批独立提交，可中断后重跑；回填期间旧 chunk 继续参与向量召回，只是暂不参与关键词召回。新版 backend 可在回填进行时启动。`-batch` 控制每批数量（默认 200），`-timeout` 默认 1 小时。
+
+从旧版 `pgvector/pgvector:pg16` 升级到 ParadeDB BM25（`050_paradedb_bm25.sql`）时，需先将数据库实例切换为 `paradedb/paradedb:v0.26.8-pg16`（或已安装并预加载 `pg_search` 的 PostgreSQL 16）：
+
+1. 停止旧版 backend/worker 写入，使用 `pg_dump -F c` 备份原库并核对 `pg_restore --list`。
+2. 启动 `paradedb/paradedb:v0.26.8-pg16`，在目标库先执行 `CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_search;`，再用 `pg_restore --no-owner --no-privileges` 恢复数据。
+3. 执行 `./bin/rag-migrate -migration 050_paradedb_bm25.sql -timeout 30m` 建立 `idx_chunks_content_bm25` 索引（直接索引存量 `content`，无需重算 Embedding），用 `./bin/rag-doctor` 核对 `pgvector` 与 `pg_search` 版本后启动新版 backend。
 
 ### 7.4 初始化系统管理员
 

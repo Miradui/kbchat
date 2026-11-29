@@ -145,18 +145,18 @@ describe('RetrievalTestPanel', () => {
   it('forwards enableKeyword and renders the keyword and fusion debug stages verbatim', async () => {
     const user = userEvent.setup();
     resources.searchKnowledgeBase.mockResolvedValue({
-      items: [{ chunkId: 'c2', documentId: 'd1', filename: 'faq.md', content: '错误码 E-4021', pageNumber: null, vectorScore: 0, keywordScore: 0.42, rerankScore: 0.9 }],
+      items: [{ chunkId: 'c2', documentId: 'd1', filename: 'faq.md', content: '错误码 E-4021', pageNumber: null, vectorScore: 0, keywordScore: 3.42, rerankScore: 0.9 }],
       rerankFallback: null,
       debug: {
         query: 'E-4021',
         vectorStage: { status: 'completed', items: [{ chunkId: 'c1', documentId: 'd1', filename: 'faq.md', content: '向量片段', pageNumber: null, vectorScore: 0.8, rank: 1 }] },
-        keywordStage: { status: 'completed', items: [{ chunkId: 'c2', documentId: 'd1', filename: 'faq.md', content: '错误码 E-4021', pageNumber: 3, keywordScore: 0.42, rank: 1 }] },
+        keywordStage: { status: 'completed', items: [{ chunkId: 'c2', documentId: 'd1', filename: 'faq.md', content: '错误码 E-4021', pageNumber: 3, keywordScore: 3.42, rank: 1 }] },
         fusionStage: { status: 'completed', items: [
           { chunkId: 'c1', pageNumber: null, vectorRank: 1, keywordRank: null, fusionScore: 0.5, vectorScore: 0.8, keywordScore: null, rank: 1 },
-          { chunkId: 'c2', pageNumber: 3, vectorRank: null, keywordRank: 1, fusionScore: 0.5, vectorScore: 0, keywordScore: 0.42, rank: 2 },
+          { chunkId: 'c2', pageNumber: 3, vectorRank: null, keywordRank: 1, fusionScore: 0.5, vectorScore: 0, keywordScore: 3.42, rank: 2 },
         ] },
         rerankStage: { status: 'completed', input: [{ chunkId: 'c1', pageNumber: null, rank: 1 }, { chunkId: 'c2', pageNumber: 3, rank: 2 }], output: [{ chunkId: 'c2', pageNumber: 3, rerankScore: 0.9, rank: 1 }] },
-        finalStage: { items: [{ chunkId: 'c2', pageNumber: 3, vectorScore: 0, keywordScore: 0.42, fusionScore: 0.5, rerankScore: 0.9, rank: 1 }] },
+        finalStage: { items: [{ chunkId: 'c2', pageNumber: 3, vectorScore: 0, keywordScore: 3.42, fusionScore: 0.5, rerankScore: 0.9, rank: 1 }] },
         rerankFallback: null,
       },
     });
@@ -167,11 +167,12 @@ describe('RetrievalTestPanel', () => {
     expect(resources.searchKnowledgeBase).toHaveBeenCalledWith('kb1', expect.objectContaining({ enableKeyword: true, debug: true }));
     const debug = await screen.findByRole('region', { name: '检索调试信息' });
     expect(debug).toHaveTextContent('关键词召回 (已完成 · 1)');
+    expect(debug).toHaveTextContent('BM25 分 3.42');
     expect(debug).toHaveTextContent('融合 (已融合 · 2)');
     expect(debug).toHaveTextContent('向量第 1 · 关键词第 —');
     expect(debug).toHaveTextContent('向量第 — · 关键词第 1');
-    expect(debug).toHaveTextContent('关键词 0.42');
-    expect(screen.getByText(/相关度 0\.00.*关键词 0\.42.*精排/)).toBeInTheDocument();
+    expect(debug).toHaveTextContent('BM25 3.42');
+    expect(screen.getByText(/相关度 0\.00.*BM25 3\.42.*精排/)).toBeInTheDocument();
   });
 
   it('marks keyword recall as disabled and fusion as skipped when the library turned it off', async () => {

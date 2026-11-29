@@ -73,6 +73,60 @@ func Tokenize(text string) []string {
 	return tokens
 }
 
+// BM25Query normalizes a user search query before passing it to ParadeDB's
+// `|||` operator indexed with `pdb.jieba`. Unlike Tokenize, CJK runs are kept
+// intact for Jieba word segmentation rather than pre-split into bigrams, while
+// standalone punctuation and symbols are stripped so `pdb.jieba` never matches
+// chunks on punctuation tokens. Latin/digit runs preserve internal '-', '_' and
+// '.' (with trailing joiners trimmed), and oversized tokens (>64 bytes) are
+// dropped. Returns "" when no searchable terms remain.
+func BM25Query(text string) string {
+	var parts []string
+	var word []rune
+	var cjk []rune
+
+	flushWord := func() {
+		if len(word) == 0 {
+			return
+		}
+		trimmed := strings.TrimRight(string(word), "-_.")
+		if trimmed != "" && fits(trimmed) {
+			parts = append(parts, trimmed)
+		}
+		word = word[:0]
+	}
+	flushCJK := func() {
+		if len(cjk) == 0 {
+			return
+		}
+		run := string(cjk)
+		if utf8.ValidString(run) {
+			parts = append(parts, run)
+		}
+		cjk = cjk[:0]
+	}
+
+	for _, r := range text {
+		switch {
+		case isCJK(r):
+			flushWord()
+			cjk = append(cjk, r)
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			flushCJK()
+			word = append(word, unicode.ToLower(r))
+		case (r == '-' || r == '_' || r == '.') && len(word) > 0:
+			flushCJK()
+			word = append(word, r)
+		default:
+			flushWord()
+			flushCJK()
+		}
+	}
+	flushWord()
+	flushCJK()
+	return strings.Join(parts, " ")
+}
+
 // appendWordTokens emits the whole word (with trailing joiners trimmed, so a
 // sentence-final "abc." indexes as "abc") and, when the word contained
 // joiners, each non-empty part.

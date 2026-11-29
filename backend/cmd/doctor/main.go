@@ -55,6 +55,11 @@ func main() {
 	default:
 		log.Info("pgvector supports iterative index scans", zap.String("version", vector.Version))
 	}
+	if search := repository.NewChunkRepository(db).PgSearch(ctx); search.Version == "" {
+		log.Warn("pg_search extension not found; use paradedb/paradedb:v0.26.8-pg16 and apply migration 050")
+	} else {
+		log.Info("pg_search BM25 extension available", zap.String("version", search.Version))
+	}
 
 	redisClient := cache.Open(cfg)
 	if err := cache.Ping(ctx, redisClient); err != nil {

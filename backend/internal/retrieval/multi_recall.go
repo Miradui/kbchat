@@ -14,7 +14,11 @@ import (
 	"time"
 )
 
-func (s *Service) recallOne(ctx context.Context, kbID uuid.UUID, queryVector []float32, options searchOptions, req dto.SearchRequest) (searchDebugInput, error) {
+type crossKBKeywordSearcher interface {
+	SearchByKeywordAcrossKBs(ctx context.Context, kbIDs []uuid.UUID, query string, limit int) ([]repository.SearchResult, error)
+}
+
+func (s *Service) recallOne(ctx context.Context, kbID uuid.UUID, queryVector []float32, options searchOptions, req dto.SearchRequest, runKeyword bool) (searchDebugInput, error) {
 	vectorCtx, vectorSpan := observability.Start(ctx, "rag.vector_recall", attribute.String("knowledge_base.id", kbID.String()))
 	vectorCandidates, err := s.chunks.SearchByVector(vectorCtx, kbID, queryVector, options.vectorTopN)
 	if err != nil {
@@ -36,7 +40,7 @@ func (s *Service) recallOne(ctx context.Context, kbID uuid.UUID, queryVector []f
 	keywordStageStatus := "disabled"
 	fusionStageStatus := "skipped"
 	var fused []fusedCandidate
-	if options.enableKeyword {
+	if runKeyword {
 		keywordStart := time.Now()
 		keywordCtx, keywordSpan := observability.Start(ctx, "rag.keyword_recall")
 		keywordCandidates, err = s.chunks.SearchByKeyword(keywordCtx, kbID, req.Query, options.vectorTopN)
@@ -46,7 +50,7 @@ func (s *Service) recallOne(ctx context.Context, kbID uuid.UUID, queryVector []f
 		s.metrics.ObserveSince(ctx, observability.MetricKeyword, keywordStart)
 		if err != nil {
 			// Keyword recall is an addition to vector recall, not a prerequisite:
-			// a broken GIN index or a missing search_vector column must not take
+			// a broken BM25 index or missing pg_search extension must not take
 			// down retrieval that worked before hybrid search existed. The stage
 			// is reported as failed in debug output and the vector list is used
 			// alone, with vector-score thresholds as before.
@@ -88,9 +92,17 @@ func (s *Service) recallMany(ctx context.Context, bases []*model.KnowledgeBase, 
 func (s *Service) recallBases(ctx context.Context, bases []*model.KnowledgeBase, vector []float32, options searchOptions, req dto.SearchRequest, automatic bool) (searchDebugInput, error) {
 	all := searchDebugInput{keywordStageStatus: "disabled", fusionStageStatus: "skipped"}
 	groups := make([]searchDebugInput, 0, len(bases))
+	crossSearcher, hasCrossSearcher := s.chunks.(crossKBKeywordSearcher)
+	useCrossKBKeyword := automatic && options.enableKeyword && hasCrossSearcher && len(bases) > 1
+	perBaseKeyword := options.enableKeyword && !useCrossKBKeyword
+
 	failed := false
+	kbNames := make(map[uuid.UUID]string, len(bases))
+	kbIDs := make([]uuid.UUID, 0, len(bases))
 	for _, kb := range bases {
-		group, err := s.recallOne(ctx, kb.ID, vector, options, req)
+		kbNames[kb.ID] = kb.Name
+		kbIDs = append(kbIDs, kb.ID)
+		group, err := s.recallOne(ctx, kb.ID, vector, options, req, perBaseKeyword)
 		if err != nil {
 			return all, err
 		}
@@ -111,6 +123,30 @@ func (s *Service) recallBases(ctx context.Context, bases []*model.KnowledgeBase,
 		all.exactFallback = all.exactFallback || group.exactFallback
 		failed = failed || group.keywordStageStatus == "failed"
 		groups = append(groups, group)
+	}
+	if useCrossKBKeyword {
+		keywordStart := time.Now()
+		keywordCtx, keywordSpan := observability.Start(ctx, "rag.keyword_recall", attribute.Int("rag.knowledge_base_count", len(kbIDs)))
+		crossCandidates, err := crossSearcher.SearchByKeywordAcrossKBs(keywordCtx, kbIDs, req.Query, options.vectorTopN)
+		keywordSpan.SetAttributes(attribute.Int("rag.candidate_count", len(crossCandidates)))
+		observability.Finish(keywordSpan, err)
+		s.metrics.RecordProviderResult(ctx, observability.ProviderKeyword, err)
+		s.metrics.ObserveSince(ctx, observability.MetricKeyword, keywordStart)
+		if err != nil {
+			if log := s.metrics.Logger(ctx); log != nil {
+				log.Warn("cross-kb keyword recall failed; falling back to vector recall", zap.Int("knowledgeBaseCount", len(kbIDs)), zap.Error(err))
+			}
+			failed = true
+			all.keywordCandidates = nil
+		} else {
+			crossCandidates = limitSearchResults(crossCandidates, options.vectorTopN)
+			for i := range crossCandidates {
+				if crossCandidates[i].KnowledgeBaseName == "" {
+					crossCandidates[i].KnowledgeBaseName = kbNames[crossCandidates[i].KnowledgeBaseID]
+				}
+			}
+			all.keywordCandidates = crossCandidates
+		}
 	}
 	if options.enableKeyword {
 		all.keywordStageStatus, all.fusionStageStatus = "completed", "completed"
@@ -137,6 +173,7 @@ func (s *Service) recallBases(ctx context.Context, bases []*model.KnowledgeBase,
 				return a != nil && (b == nil || *a > *b)
 			})
 			keywords = limitSearchResults(all.keywordCandidates, options.vectorTopN)
+			all.keywordCandidates = keywords
 		}
 		all.fused = fuseByReciprocalRank(vectors, keywords, options.vectorTopN)
 		if !options.enableKeyword || failed {
