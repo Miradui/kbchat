@@ -1,32 +1,50 @@
+# Environment and local secrets
 .env
+.env.local
+.env.*.local
+/deploy/.env.production
+/deploy/.env.production.*
+!/deploy/.env.production.example
+/benchmarks/models.env
+
+# Editors, IDEs, and OS metadata
 .idea/
+.vscode/
 .superpowers/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
 
-# Local private documents
+# Local private documents and verification artifacts
 /private-docs/
+.playwright-cli/
+output/
 
-# Go
+# Go / Backend
 backend/bin/
 backend/tmp/
 backend/logs/
 backend/uploads/
 backend/cmd/server/uploads/
-
-# Local browser verification artifacts
-.playwright-cli/
-output/
+backend/coverage/
+*.coverprofile
+coverage.out
+*.test
 
 # Frontend
 frontend/dist/
 frontend/node_modules/
+frontend/coverage/
+frontend/.vite/
+.vitest/
+*.tsbuildinfo
 
-# Operator-specific Compose credentials and macOS metadata
-/deploy/.env.production
-/deploy/.env.production.*
-!/deploy/.env.production.example
-.DS_Store
-
-# Benchmark runtime credentials and Python bytecode
-/benchmarks/models.env
+# Python / Benchmarks
 __pycache__/
 *.pyc
+
+# Logs
+*.log
