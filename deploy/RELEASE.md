@@ -23,7 +23,7 @@ openssl rand -hex 32
 ./deploy/release.sh status
 ```
 
-`init`只接受空库，按完整文件名执行所有SQL；非1536维只在新建空库上调整向量列/HNSW，1–2000维。已有库重跑init会被拒绝。`admin`需显式新账号和密码，之后从env中移除 `BOOTSTRAP_ADMIN_PASSWORD`。只有 `init`/`migrate` 命令执行迁移，正常启动只读校验schema。访问 `http://127.0.0.1:8088`；HTTP探针还检查响应体的依赖状态。
+`init`只接受没有业务表的空库，允许ParadeDB预装的扩展所属表，按完整文件名执行所有SQL；非1536维只在新建空库上调整向量列/HNSW，1–2000维。已有业务表的库重跑init会被拒绝。`admin`需显式新账号和密码，之后从env中移除 `BOOTSTRAP_ADMIN_PASSWORD`。只有 `init`/`migrate` 命令执行迁移，正常启动只读校验schema。访问 `http://127.0.0.1:8088`；HTTP探针还检查响应体的依赖状态。
 
 `COMPOSE_PROJECT_NAME`决定数据卷归属，升级时必须保持不变。`KBCHAT_VERSION`给镜像标记版本；不同安装实例应使用不重叠的 `KBCHAT_SUBNET`/`KBCHAT_DYNAMIC_RANGE`/`KBCHAT_PROXY_IP`（固定代理IP必须在动态地址池之外）。后端只信任指定Nginx IP，Nginx覆盖客户端可伪造的转发头。使用固定 `/app/uploads` 卷路径，非root后端启动；生产不使用相对上传目录或挂载开发目录。
 
@@ -56,7 +56,7 @@ openssl rand -hex 32
 
 `backup`要求后端已停止，保存数据库自定义格式dump、上传文件归档、env、Compose配置和镜像信息及SHA-256。目录权限由umask 077限制；env含密钥，应加密转存并限制访问。备份结束保持停止，由操作者明确start；失败时不会自动重新开放写入。
 
-`restore`只接受空数据库和空上传卷，并核验备份校验和。使用**新的Compose项目和独立网络/端口**建立恢复目标；不要指向当前业务项目。准备与备份匹配的镜像及模型配置，然后：
+`restore`只接受没有业务表的空数据库（允许扩展所属表）和空上传卷，并核验备份校验和。使用**新的Compose项目和独立网络/端口**建立恢复目标；不要指向当前业务项目。准备与备份匹配的镜像及模型配置，然后：
 
 ```bash
 KBCHAT_ENV_FILE=/secure-config/restore.env ./deploy/release.sh restore /secure-backups/kbchat-20261120
@@ -77,6 +77,6 @@ KBCHAT_ENV_FILE=/secure-config/restore.env ./deploy/release.sh start
 
 ## 验证与限制
 
-`deploy/smoke-compose.sh`使用随机秘密、一次性项目和独立卷验证构建、完整初始化、重复初始化拒绝、管理员登录、SPA路由、健康、重启和doctor；结束删除它自己的测试卷，不能用于业务项目。GitHub CI在Linux amd64运行此检查。
+`deploy/smoke-compose.sh`使用随机秘密、一次性项目和独立卷验证构建、业务表非空拒绝、完整初始化、重复初始化拒绝、管理员登录、SPA路由、健康、重启和doctor；结束删除它自己的测试卷，不能用于业务项目。此检查按需手动运行；GitHub CI仅保留前端与后端检查，Compose、benchmark及可观测性检查不自动运行。
 
 发布验收证据见 `docs/14-verification.md` 的REL-COMPOSE-001。当前版本仍限定单实例；团队问题交接、多租户、SSO、跨实例worker租约、自动TLS和自动发布/回滚不在本版本范围。

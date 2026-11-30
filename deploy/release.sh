@@ -35,7 +35,17 @@ require_stopped() {
 }
 empty_database() {
   local tables
-  tables=$("${compose[@]}" exec -T postgres psql -U kbchat -d kbchat -XAt -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_tables WHERE schemaname='public'")
+  # ParadeDB preinstalls extension-owned tables even in a fresh database.
+  # Only extension members are exempt; every application table still blocks init/restore.
+  tables=$("${compose[@]}" exec -T postgres psql -U kbchat -d kbchat -XAt -v ON_ERROR_STOP=1 -c "
+    SELECT count(*) FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_depend d
+        WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.objsubid = 0
+          AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+      )")
   [[ "$tables" == 0 ]] || { echo "Database is not empty; use explicit migrate for an upgrade." >&2; exit 1; }
 }
 case "${1:-status}" in

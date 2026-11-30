@@ -35,12 +35,22 @@ cleanup() {
 }
 trap cleanup EXIT
 ./deploy/release.sh build
+expect_init_rejected() {
+  if ./deploy/release.sh init > "$smoke_dir/reinit.log" 2>&1; then
+    echo "Expected initialization to reject an existing database" >&2
+    return 1
+  fi
+  grep -q 'Database is not empty; use explicit migrate for an upgrade.' "$smoke_dir/reinit.log"
+  rm "$smoke_dir/reinit.log"
+}
+# Exercise the real PostgreSQL catalog: extension tables are allowed, but even
+# an unrelated application table must prevent full migration replay.
+"${compose[@]}" up -d --wait postgres redis
+"${compose[@]}" exec -T postgres psql -U kbchat -d kbchat -X -v ON_ERROR_STOP=1 -c 'CREATE TABLE public.smoke_init_guard (id integer)'
+expect_init_rejected
+"${compose[@]}" exec -T postgres psql -U kbchat -d kbchat -X -v ON_ERROR_STOP=1 -c 'DROP TABLE public.smoke_init_guard'
 ./deploy/release.sh init
-if ./deploy/release.sh init > "$smoke_dir/reinit.log" 2>&1; then
-  echo "Expected initialization to reject an existing database" >&2
-  exit 1
-fi
-rm "$smoke_dir/reinit.log"
+expect_init_rejected
 ./deploy/release.sh admin smoke-admin
 ./deploy/release.sh start
 python3 - <<'PY'

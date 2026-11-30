@@ -8,6 +8,28 @@ import unittest
 SCRIPT = Path(__file__).resolve().with_name('release.sh')
 
 class ReleaseGuards(unittest.TestCase):
+    def test_init_refuses_nonempty_unknown_or_failed_table_counts(self):
+        for count, status in [('1', '0'), ('', '0'), ('unknown', '0'), ('0', '42')]:
+            with self.subTest(count=count, status=status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'runtime.env').write_text('COMPOSE_PROJECT_NAME=fixture\n')
+                docker = root / 'docker'
+                docker.write_text('''#!/bin/sh
+case "$*" in
+  *" ps -a -q backend") ;;
+  *" up -d --wait postgres redis") ;;
+  *" exec -T postgres psql "*) printf '%s\\n' "$FIXTURE_COUNT"; exit "$FIXTURE_STATUS" ;;
+  *) echo "unexpected mutation" >> "$FIXTURE_CALLS"; exit 90 ;;
+esac
+''')
+                docker.chmod(0o755)
+                env = dict(os.environ, PATH=directory + os.pathsep + os.environ['PATH'],
+                           KBCHAT_ENV_FILE=str(root / 'runtime.env'), KBCHAT_OBSERVABILITY='false',
+                           FIXTURE_COUNT=count, FIXTURE_STATUS=status, FIXTURE_CALLS=str(root / 'calls'))
+                result = subprocess.run(['bash', str(SCRIPT), 'init'], env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / 'calls').exists(), 'must stop before migrations or dimension changes')
+
     def test_backup_refuses_every_live_or_uncertain_backend_state(self):
         for state in ['running', 'restarting', 'paused', 'removing', 'dead']:
             with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:

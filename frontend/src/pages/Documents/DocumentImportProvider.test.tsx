@@ -252,7 +252,8 @@ describe('DocumentImportProvider', () => {
     await selectFiles(user, [new File(['new'], 'new.md', { type: 'text/markdown' })]);
     expect(screen.getByLabelText('最近批次')).toHaveTextContent('new-doc:completed');
     expect(screen.getByLabelText('最近批次')).not.toHaveTextContent('doc1');
-    await user.click(screen.getByRole('button', { name: '上传任务' }));
+    // The batch snapshot arrives before dialog disposal restores background access.
+    await user.click(await screen.findByRole('button', { name: '上传任务' }));
     await user.click(screen.getByRole('button', { name: '清除已结束记录' }));
     await user.keyboard('{Escape}');
     expect(screen.getByLabelText('最近批次')).toHaveTextContent('无');
