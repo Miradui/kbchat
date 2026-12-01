@@ -15,9 +15,18 @@ const CODES: DocumentErrorCode[] = [
   'internal',
   'table_limit_exceeded',
   'table_import_invalid',
+  'document_limit_exceeded',
 ];
 
 describe('documentFailureCopy', () => {
+  it('asks users to split resource-limited documents instead of retrying unchanged input', () => {
+    const copy = documentFailureCopy({ errorCode: 'document_limit_exceeded', errorMessage: 'private parser diagnostic' });
+    expect(copy.reason).toContain('资源限制');
+    expect(copy.advice).toContain('拆分');
+    expect(copy.retryable).toBe(false);
+    expect(copy.reason).not.toContain('private');
+  });
+
   it.each(['xlsx', 'csv'])('explains missing table data instead of OCR for %s', (fileType) => {
     const copy = documentFailureCopy({ errorCode: 'empty_content', errorMessage: null, fileType });
     expect(copy.reason).toContain('数据行');

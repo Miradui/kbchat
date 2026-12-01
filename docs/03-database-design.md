@@ -1,6 +1,6 @@
 # 数据库设计
 
-数据库为PostgreSQL + pgvector + pg_search（推荐使用 `paradedb/paradedb:v0.26.8-pg16`），需启用 `CREATE EXTENSION IF NOT EXISTS vector` 与 `CREATE EXTENSION IF NOT EXISTS pg_search`。当前dev的迁移最高为 **050**，以 [SQL迁移](../backend/migrations) 和 [启动检查](../backend/internal/database/database.go) 核对实际要求。本页SQL是字段/关系摘录，不替代迁移；初始化、升级和备份见 [部署运维](13-deployment.md#7-数据库初始化和升级)。权限以 [API能力矩阵](04-api-design.md#权限与能力矩阵) 为准。
+数据库为PostgreSQL + pgvector + pg_search（推荐使用 `paradedb/paradedb:v0.26.8-pg16`），需启用 `CREATE EXTENSION IF NOT EXISTS vector` 与 `CREATE EXTENSION IF NOT EXISTS pg_search`。当前dev的迁移最高为 **051**，以 [SQL迁移](../backend/migrations) 和 [启动检查](../backend/internal/database/database.go) 核对实际要求。本页SQL是字段/关系摘录，不替代迁移；初始化、升级和备份见 [部署运维](13-deployment.md#7-数据库初始化和升级)。权限以 [API能力矩阵](04-api-design.md#权限与能力矩阵) 为准。
 
 表按账户、知识管理、文档、任务、会话和评测分组，迁移补充集中在文末。不得把文件二进制写入数据库。
 
@@ -588,3 +588,7 @@ USING paradedb (
 ## ParadeDB BM25 关键词索引（050）
 
 `050_paradedb_bm25.sql` 安装 `vector` 与 `pg_search` 扩展，并在 `document_chunks` 上创建 `idx_chunks_content_bm25`（`USING paradedb (id, knowledge_base_id, document_id, (content::pdb.jieba('trim=true', 'search_mode=true', 'remove_long=64')))`）。要求 PostgreSQL 的 `shared_preload_libraries` 包含 `pg_search`（仓库 Compose、CI 和基准环境已统一锁定 `paradedb/paradedb:v0.26.8-pg16`）。启动只读校验会核对 `pg_search` 扩展和 `idx_chunks_content_bm25` 索引存在，缺失时拒绝启动。现有 `search_vector` 列与写入路径在过渡期内保持保留，不破坏回退和既有基准数据导入。
+
+## 文档资源预算错误（051）
+
+`051_document_resource_limits.sql` 仅扩展 `documents_error_code_check`，在完整保留既有错误码与NULL的基础上允许 `document_limit_exceeded`；不改字段、索引或历史行，不重处理文档，可重复执行。新代码启动只读校验要求该值存在，已有库须在停写备份后显式执行缺失的051再启动。处理预算与旧索引保留合同见 [RAG规范](05-rag-pipeline.md#文档处理总预算)。

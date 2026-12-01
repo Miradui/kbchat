@@ -29,6 +29,7 @@ func TestErrorCodeSetMatchesTheMigrationCheckConstraint(t *testing.T) {
 		ErrorCodeCancelled,
 		ErrorCodeInternal,
 		ErrorCodeTableLimit,
+		ErrorCodeDocumentLimit,
 		ErrorCodeTableImport,
 		ErrorCodePDFLimit, ErrorCodeOCRUnavailable, ErrorCodeOCRTimeout, ErrorCodeOCRFailed, ErrorCodeOCRLimit,
 	}
@@ -38,12 +39,12 @@ func TestErrorCodeSetMatchesTheMigrationCheckConstraint(t *testing.T) {
 }
 
 // checkConstraintValues pulls the quoted values out of one named CHECK constraint in
-// migration 043. Parsed rather than hard-coded: a copy of the list here would drift
+// migration 051. Parsed rather than hard-coded: a copy of the list here would drift
 // from the migration in exactly the way this test exists to catch.
 func checkConstraintValues(t *testing.T, constraintName string) []string {
 	t.Helper()
 
-	path := filepath.Join("..", "..", "..", "migrations", "043_document_pdf_ocr.sql")
+	path := filepath.Join("..", "..", "..", "migrations", "051_document_resource_limits.sql")
 	content, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read migration: %v", err)

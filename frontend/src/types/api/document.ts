@@ -20,6 +20,7 @@ export type TextDocumentInput = { title: string; content: string; format: 'md' |
  * can grow server-side before the client knows the new member.
  */
 export type DocumentErrorCode =
+  | 'document_limit_exceeded'
   | 'pdf_limit_exceeded'
   | 'ocr_unavailable'
   | 'ocr_timeout'

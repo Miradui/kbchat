@@ -11,6 +11,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"kbchat/backend/internal/document/lexer"
+	"kbchat/backend/internal/document/limits"
 	"kbchat/backend/internal/document/parser"
 	"kbchat/backend/internal/document/splitter"
 	"kbchat/backend/internal/document/tableconfig"
@@ -153,13 +154,47 @@ func (p *Processor) Process(ctx context.Context, job *model.DocumentJob) error {
 	if parseErr != nil {
 		return parseErr
 	}
+	// Validate even custom parsers before allocating chunks or calling a provider.
+	remainingText := limits.MaxTextBytes
+	for _, segment := range parsedDocument.Segments {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(segment.Content) > remainingText {
+			return limits.ErrExceeded
+		}
+		remainingText -= len(segment.Content)
+	}
+	maxChunks := limits.MaxChunks
+	if p.embeddingDimension > 0 {
+		// Divide first: dimension*4 may overflow, and a zero chunk budget must
+		// not be passed to the splitter (where zero means the default limit).
+		vectorChunks := (limits.MaxVectorBytes / 4) / p.embeddingDimension
+		if vectorChunks == 0 {
+			return limits.ErrExceeded
+		}
+		maxChunks = min(maxChunks, vectorChunks)
+	}
+	pdfSnapshot, err := parser.EncodePDFSnapshot(parsedDocument)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err != nil {
+		return err
+	}
 	if err := p.documents.UpdateStatus(ctx, document.ID, job.ID, "chunking", chunkingProgress, ""); err != nil {
 		return err
 	}
-	_, chunkSpan := observability.Start(ctx, "document.chunk")
-	parts := p.splitter.SplitDocument(parsedDocument)
+	chunkCtx, chunkSpan := observability.Start(ctx, "document.chunk")
+	parts, splitErr := p.splitter.SplitDocumentWithLimits(chunkCtx, parsedDocument, maxChunks)
 	chunkSpan.SetAttributes(attribute.Int("document.chunk_count", len(parts)))
-	chunkSpan.End()
+	observability.Finish(chunkSpan, splitErr)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if splitErr != nil {
+		return splitErr
+	}
 	if len(parts) == 0 {
 		return ErrEmptyContent
 	}
@@ -172,6 +207,7 @@ func (p *Processor) Process(ctx context.Context, job *model.DocumentJob) error {
 	}
 
 	rows := make([]model.DocumentChunk, 0, len(parts))
+	remainingVectorValues := limits.MaxVectorBytes / 4
 	for start := 0; start < len(parts); start += embeddingBatchSize {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -199,9 +235,12 @@ func (p *Processor) Process(ctx context.Context, job *model.DocumentJob) error {
 			// knows the failure came from the embedding provider, and the provider
 			// errors themselves are plain fmt.Errorf values.
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return err
+				return ctxErr
 			}
 			return fmt.Errorf("%w: %w", ErrEmbeddingFailed, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if err := validateEmbeddingCount(len(texts), len(embeddings)); err != nil {
 			return fmt.Errorf("%w: %w", ErrEmbeddingFailed, err)
@@ -213,6 +252,12 @@ func (p *Processor) Process(ctx context.Context, job *model.DocumentJob) error {
 			return err
 		}
 
+		for _, vector := range embeddings {
+			if len(vector) > remainingVectorValues {
+				return limits.ErrExceeded
+			}
+			remainingVectorValues -= len(vector)
+		}
 		for i, vector := range embeddings {
 			if p.embeddingDimension > 0 && len(vector) != p.embeddingDimension {
 				return fmt.Errorf("%w: vector dimension %d, expected %d", ErrEmbeddingFailed, len(vector), p.embeddingDimension)
@@ -247,10 +292,7 @@ func (p *Processor) Process(ctx context.Context, job *model.DocumentJob) error {
 	if p.embeddingModel != "" && p.embeddingDimension > 0 {
 		publication.Embedding = &repository.EmbeddingIdentity{Model: p.embeddingModel, Dimension: p.embeddingDimension}
 	}
-	publication.PDFTextSnapshot, err = parser.EncodePDFSnapshot(parsedDocument)
-	if err != nil {
-		return err
-	}
+	publication.PDFTextSnapshot = pdfSnapshot
 	publishCtx, publishSpan := observability.Start(ctx, "document.publish", attribute.Int("document.chunk_count", len(rows)))
 	publishErr := p.chunks.PublishByDocument(publishCtx, document.ID, job.ID, rows, publication)
 	observability.Finish(publishSpan, publishErr)

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"kbchat/backend/internal/document/limits"
 	"kbchat/backend/internal/document/parser"
 	"kbchat/backend/internal/repository"
 	"kbchat/backend/internal/storage"
@@ -19,6 +20,8 @@ func TestClassifyErrorMapsKnownCauses(t *testing.T) {
 		want string
 	}{
 		{"nil", nil, ""},
+		{"document limit", limits.ErrExceeded, ErrorCodeDocumentLimit},
+		{"cancelled document limit", errors.Join(limits.ErrExceeded, context.Canceled), ErrorCodeCancelled},
 		{"invalid utf8", fmt.Errorf("parse md: %w", parser.ErrEncodingInvalid), ErrorCodeEncodingInvalid},
 		{"corrupt pdf", fmt.Errorf("open pdf: %w: %w", parser.ErrCorruptFile, errors.New("EOF")), ErrorCodeCorruptFile},
 		{"no extractable text", ErrEmptyContent, ErrorCodeEmptyContent},

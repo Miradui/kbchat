@@ -233,6 +233,9 @@ func validateSchema(ctx context.Context, db *gorm.DB) error {
 				return fmt.Errorf("database schema incompatible: missing %s; apply migration 043_document_pdf_ocr.sql", code)
 			}
 		}
+		if !strings.Contains(errorConstraint, "'document_limit_exceeded'") {
+			return fmt.Errorf("database schema incompatible: missing document_limit_exceeded; apply migration 051_document_resource_limits.sql")
+		}
 		// A stale intent constraint is invisible until an answer has already been
 		// generated: the write at the end of a general turn is what fails, so it is
 		// checked here instead.

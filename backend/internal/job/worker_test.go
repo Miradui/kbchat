@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"kbchat/backend/internal/document/limits"
 	"kbchat/backend/internal/document/parser"
 	"kbchat/backend/internal/document/processor"
 	"kbchat/backend/internal/model"
@@ -185,6 +186,7 @@ func TestWorkerFailsPermanentErrorsWithoutRetrying(t *testing.T) {
 		err  error
 		code string
 	}{
+		{"document limit", fmt.Errorf("resource budget: %w", limits.ErrExceeded), processor.ErrorCodeDocumentLimit},
 		{"encoding", fmt.Errorf("parse md: %w", parser.ErrEncodingInvalid), processor.ErrorCodeEncodingInvalid},
 		{"corrupt", fmt.Errorf("parse pdf: %w", parser.ErrCorruptFile), processor.ErrorCodeCorruptFile},
 		{"empty", processor.ErrEmptyContent, processor.ErrorCodeEmptyContent},

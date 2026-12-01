@@ -1,6 +1,8 @@
 package splitter
 
 import (
+	"context"
+	"kbchat/backend/internal/document/limits"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -81,13 +83,49 @@ func (s *Splitter) Split(text string) []Chunk {
 }
 
 func (s *Splitter) SplitDocument(document parser.ParsedDocument) []Chunk {
+	chunks, _ := s.splitDocument(context.Background(), document, 0)
+	return chunks
+}
+
+// SplitDocumentWithLimits aborts without exposing partial chunks. Nonpositive or
+// excessive limits use the shared maximum; callers may supply a smaller budget.
+func (s *Splitter) SplitDocumentWithLimits(ctx context.Context, document parser.ParsedDocument, maxChunks int) ([]Chunk, error) {
+	if maxChunks <= 0 || maxChunks > limits.MaxChunks {
+		maxChunks = limits.MaxChunks
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := parser.CheckTextLimit(document); err != nil {
+		return nil, err
+	}
+	return s.splitDocument(ctx, document, maxChunks)
+}
+
+func (s *Splitter) splitDocument(ctx context.Context, document parser.ParsedDocument, maxChunks int) ([]Chunk, error) {
 	fileType := normalizeFileType(document.FileType)
-	chunks := make([]Chunk, 0, len(document.Segments))
+	chunks := make([]Chunk, 0)
 	for _, segment := range document.Segments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		emit := func(chunk Chunk) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if maxChunks > 0 && len(chunks) >= maxChunks {
+				return limits.ErrExceeded
+			}
+			if segment.TextSource == "ocr" || segment.TextSource == "ocr_corrected" {
+				chunk.Metadata["textSource"] = segment.TextSource
+			}
+			chunk.Index = len(chunks)
+			chunks = append(chunks, chunk)
+			return nil
+		}
 		if segment.Table != nil {
-			for _, chunk := range s.splitTableRow(fileType, segment.Table) {
-				chunk.Index = len(chunks)
-				chunks = append(chunks, chunk)
+			if err := s.splitTableRowInto(ctx, fileType, segment.Table, maxChunks, emit); err != nil {
+				return nil, err
 			}
 			continue
 		}
@@ -95,113 +133,44 @@ func (s *Splitter) SplitDocument(document parser.ParsedDocument) []Chunk {
 		if text == "" {
 			continue
 		}
-		blocks := parseBlocks(text, structuredMarkdown(fileType), fileType, segment.PageNumber)
-		for _, chunk := range s.splitBlocks(blocks) {
-			if segment.TextSource == "ocr" || segment.TextSource == "ocr_corrected" {
-				chunk.Metadata["textSource"] = segment.TextSource
+		current := chunkBuilder{}
+		consume := func(original block) error {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			chunk.Index = len(chunks)
-			chunks = append(chunks, chunk)
-		}
-	}
-	return chunks
-}
-
-func (s *Splitter) splitBlocks(blocks []block) []Chunk {
-	chunks := make([]Chunk, 0, len(blocks))
-	current := chunkBuilder{}
-	overlap := ""
-
-	for _, original := range blocks {
-		for _, item := range s.splitOversizeBlock(original) {
-			if current.empty() {
+			for item := range s.oversize(splitStream{ctx: ctx}, original) {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if current.empty() {
+					current = s.newChunkBuilder(item, "")
+					continue
+				}
+				if sameSource(current, item) && sameHeadingPath(current.headingPath, item.headingPath) && s.fits(current.withBlock(item)) {
+					current.addBlock(item)
+					continue
+				}
+				if err := emit(current.chunk(0, s.chunkSize)); err != nil {
+					return err
+				}
+				overlap := ""
+				if current.structureType() == "paragraph" && sameSource(current, item) && sameHeadingPath(current.headingPath, item.headingPath) {
+					overlap = s.overlapText(current.body())
+				}
 				current = s.newChunkBuilder(item, overlap)
-				overlap = ""
-				continue
 			}
-
-			if sameSource(current, item) && sameHeadingPath(current.headingPath, item.headingPath) && s.fits(current.withBlock(item)) {
-				current.addBlock(item)
-				continue
+			return ctx.Err()
+		}
+		if err := parseBlocksInto(ctx, text, structuredMarkdown(fileType), fileType, segment.PageNumber, consume); err != nil {
+			return nil, err
+		}
+		if !current.empty() {
+			if err := emit(current.chunk(0, s.chunkSize)); err != nil {
+				return nil, err
 			}
-
-			chunks = append(chunks, current.chunk(len(chunks), s.chunkSize))
-			overlap = ""
-			if current.structureType() == "paragraph" && sameSource(current, item) && sameHeadingPath(current.headingPath, item.headingPath) {
-				overlap = s.overlapText(current.body())
-			}
-			current = s.newChunkBuilder(item, overlap)
-			overlap = ""
 		}
 	}
-
-	if !current.empty() {
-		chunks = append(chunks, current.chunk(len(chunks), s.chunkSize))
-	}
-
-	return chunks
-}
-
-func (s *Splitter) splitOversizeBlock(item block) []block {
-	if s.fits(newChunkBuilder(item, "")) {
-		return []block{item}
-	}
-
-	prefixBudget := estimateTokens(headingPrefix(item.headingPath))
-	budget := s.chunkSize - prefixBudget
-	if budget < 1 {
-		budget = 1
-	}
-	if item.structureType == "paragraph" {
-		if overlapBudget := s.effectiveOverlapBudget(); overlapBudget > 0 && budget > overlapBudget {
-			budget -= overlapBudget
-		}
-	}
-
-	switch item.structureType {
-	case "code":
-		return splitOversizeCodeBlock(item, budget)
-	case "heading":
-		return splitOversizeHeadingBlock(item, s.chunkSize)
-	case "table":
-		return splitOversizeTableBlock(item, budget)
-	case "list":
-		return splitOversizeListBlock(item, budget)
-	}
-
-	spans := splitTextToBudgetSpans(item.content, budget)
-	return blocksFromSpans(item, spans, nil)
-}
-
-func splitOversizeHeadingBlock(item block, budget int) []block {
-	if len(item.headingPath) > 0 {
-		item.content = item.headingPath[len(item.headingPath)-1]
-	}
-	return blocksFromSpans(item, splitTextToBudgetSpans(item.content, budget), nil)
-}
-
-func blocksFromSpans(item block, spans []textSpan, decorate func(string) string) []block {
-	result := make([]block, 0, len(spans))
-	for _, span := range spans {
-		part := item.content[span.start:span.end]
-		if part == "" {
-			continue
-		}
-		if decorate != nil {
-			part = decorate(part)
-		}
-		result = append(result, block{
-			content:       part,
-			fileType:      item.fileType,
-			pageNumber:    copyIntPointer(item.pageNumber),
-			headingPath:   copyStrings(item.headingPath),
-			headingOnly:   item.headingOnly,
-			structureType: item.structureType,
-			startOffset:   item.startOffset + span.start,
-			endOffset:     item.startOffset + span.end,
-		})
-	}
-	return result
+	return chunks, nil
 }
 
 func (s *Splitter) newChunkBuilder(item block, overlap string) chunkBuilder {
@@ -355,15 +324,23 @@ func structuredMarkdown(fileType string) bool {
 	return fileType == "md" || fileType == "docx"
 }
 
-func parseBlocks(text string, markdown bool, fileType string, pageNumber *int) []block {
+func parseBlocksInto(ctx context.Context, text string, markdown bool, fileType string, pageNumber *int, emit func(block) error) error {
+	var emitErr error
+	appendBlock := func(item block) {
+		if emitErr == nil {
+			emitErr = emit(item)
+		}
+	}
 	lines := strings.SplitAfter(text, "\n")
 	tableLines := map[int]struct{}{}
 	if markdown {
-		tableLines = markdownTableLineIndexes(lines)
+		tableLines = markdownTableLineIndexes(ctx, lines)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
-	blocks := make([]block, 0, len(lines))
 	headingPath := []string{}
-	pendingLines := []string{}
+	pendingLines := 0
 	pendingType := ""
 	pendingStart := 0
 	pendingEnd := 0
@@ -377,7 +354,7 @@ func parseBlocks(text string, markdown bool, fileType string, pageNumber *int) [
 		if lastHeadingLevel == 0 || contentAfterHeading {
 			return
 		}
-		blocks = append(blocks, block{
+		appendBlock(block{
 			content:       headingPrefix(headingPath),
 			fileType:      fileType,
 			pageNumber:    copyIntPointer(pageNumber),
@@ -391,14 +368,14 @@ func parseBlocks(text string, markdown bool, fileType string, pageNumber *int) [
 	}
 
 	flush := func() {
-		if len(pendingLines) == 0 {
+		if pendingLines == 0 {
 			return
 		}
 
 		content := strings.TrimRightFunc(text[pendingStart:pendingEnd], unicode.IsSpace)
 		contentSpan := textSpan{start: pendingStart, end: pendingStart + len(content)}
 		if content != "" {
-			blocks = append(blocks, block{
+			appendBlock(block{
 				content:       content,
 				fileType:      fileType,
 				pageNumber:    copyIntPointer(pageNumber),
@@ -409,13 +386,19 @@ func parseBlocks(text string, markdown bool, fileType string, pageNumber *int) [
 			})
 			contentAfterHeading = true
 		}
-		pendingLines = nil
+		pendingLines = 0
 		pendingType = ""
 		pendingStart = 0
 		pendingEnd = 0
 	}
 
 	for i := 0; i < len(lines); i++ {
+		if emitErr != nil {
+			return emitErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		raw := strings.TrimSuffix(lines[i], "\n")
 		lineStart := offset
 		lineEnd := offset + len(raw)
@@ -450,6 +433,9 @@ func parseBlocks(text string, markdown bool, fileType string, pageNumber *int) [
 				codeStart := lineStart
 				codeEnd := lineEnd
 				for i+1 < len(lines) {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					i++
 					raw = strings.TrimSuffix(lines[i], "\n")
 					codeEnd = offset + len(raw)
@@ -464,7 +450,7 @@ func parseBlocks(text string, markdown bool, fileType string, pageNumber *int) [
 					if paired && strings.TrimSpace(bodyContent) == "" {
 						continue
 					}
-					blocks = append(blocks, block{
+					appendBlock(block{
 						content:       content,
 						fileType:      fileType,
 						pageNumber:    copyIntPointer(pageNumber),
@@ -494,17 +480,17 @@ func parseBlocks(text string, markdown bool, fileType string, pageNumber *int) [
 		if pendingType != "" && pendingType != lineType {
 			flush()
 		}
-		if len(pendingLines) == 0 {
+		if pendingLines == 0 {
 			pendingStart = lineStart
 		}
-		pendingLines = append(pendingLines, strings.TrimSpace(raw))
+		pendingLines++
 		pendingType = lineType
 		pendingEnd = lineEnd
 	}
 
 	flush()
 	appendPendingHeading()
-	return blocks
+	return emitErr
 }
 
 func parseHeading(line string) (int, string, bool) {
@@ -609,9 +595,12 @@ func structureTypeForLine(line string) string {
 	return "paragraph"
 }
 
-func markdownTableLineIndexes(lines []string) map[int]struct{} {
+func markdownTableLineIndexes(ctx context.Context, lines []string) map[int]struct{} {
 	result := make(map[int]struct{})
 	for index := 0; index+1 < len(lines); index++ {
+		if ctx.Err() != nil {
+			return result
+		}
 		header, headerOK := markdownBlockLine(strings.TrimSuffix(lines[index], "\n"))
 		separator, separatorOK := markdownBlockLine(strings.TrimSuffix(lines[index+1], "\n"))
 		if !headerOK || !separatorOK {
@@ -628,6 +617,9 @@ func markdownTableLineIndexes(lines []string) map[int]struct{} {
 		result[index+1] = struct{}{}
 		next := index + 2
 		for ; next < len(lines); next++ {
+			if ctx.Err() != nil {
+				return result
+			}
 			row, ok := markdownBlockLine(strings.TrimSuffix(lines[next], "\n"))
 			if !ok {
 				break
@@ -689,53 +681,6 @@ func listContinuationIndent(line string) (string, bool) {
 	return "", false
 }
 
-func splitOversizeListBlock(item block, budget int) []block {
-	lines := listLineTextSpans(item.content)
-	result := make([]block, 0, len(lines))
-	pending := make([]textSpan, 0, len(lines))
-	flushPending := func() {
-		if len(pending) == 0 {
-			return
-		}
-		result = append(result, blocksFromSpans(item, packTextSpans(item.content, pending, budget), nil)...)
-		pending = nil
-	}
-
-	for _, line := range lines {
-		content := item.content[line.start:line.end]
-		if estimateTokens(content) <= budget {
-			pending = append(pending, line)
-			continue
-		}
-
-		flushPending()
-		marker, ok := listMarker(content)
-		if !ok {
-			marker, ok = listContinuationIndent(content)
-		}
-		bodyContent, body := trimTextSpan(item.content, line.start+len(marker), line.end)
-		bodyBudget := budget - estimateTokens(marker)
-		if !ok || bodyContent == "" || bodyBudget < 1 {
-			spans := offsetTextSpans(splitTextToBudgetSpans(content, budget), line.start)
-			result = append(result, blocksFromSpans(item, spans, nil)...)
-			continue
-		}
-
-		relativeSpans := splitTextToBudgetSpans(bodyContent, bodyBudget)
-		spans := make([]textSpan, 0, len(relativeSpans))
-		for _, span := range relativeSpans {
-			spans = append(spans, textSpan{start: body.start + span.start, end: body.start + span.end})
-		}
-		parts := blocksFromSpans(item, spans, func(part string) string { return marker + part })
-		if len(parts) > 0 {
-			parts[0].startOffset = item.startOffset + line.start
-		}
-		result = append(result, parts...)
-	}
-	flushPending()
-	return result
-}
-
 func listMarker(line string) (string, bool) {
 	contentStart := 0
 	for contentStart < len(line) && (line[contentStart] == ' ' || line[contentStart] == '\t') {
@@ -767,171 +712,22 @@ func orderedListMarker(line string) (string, bool) {
 	return "", false
 }
 
-func splitOversizeCodeBlock(item block, budget int) []block {
-	opening, closing, bodyContent, bodySpan, ok := fencedCodeParts(item.content)
-	if !ok {
-		return blocksFromSpans(item, splitLineAwareTextToBudgetSpans(item.content, budget), nil)
-	}
-	if strings.TrimSpace(bodyContent) == "" {
-		return nil
-	}
-	bodyBudget := budget - estimateTokens(opening+"\n"+closing)
-	if bodyBudget < 1 {
-		spans := offsetTextSpans(splitCodeBodyToBudgetSpans(bodyContent, budget), bodySpan.start)
-		return blocksFromSpans(item, spans, nil)
-	}
-
-	relativeSpans := splitCodeBodyToBudgetSpans(bodyContent, bodyBudget)
-	spans := make([]textSpan, 0, len(relativeSpans))
-	for _, span := range relativeSpans {
-		spans = append(spans, textSpan{
-			start: bodySpan.start + span.start,
-			end:   bodySpan.start + span.end,
-		})
-	}
-	return blocksFromSpans(item, spans, func(content string) string {
-		if strings.HasSuffix(content, "\n") {
-			return opening + "\n" + content + closing
-		}
-		return opening + "\n" + content + "\n" + closing
-	})
-}
-
 func fencedCodeParts(content string) (string, string, string, textSpan, bool) {
-	lines := lineTextSpans(content)
-	if len(lines) < 2 {
+	firstEnd := strings.IndexByte(content, '\n')
+	if firstEnd < 0 {
 		return "", "", "", textSpan{}, false
 	}
-
-	opening := content[lines[0].start:lines[0].end]
+	lastStart := strings.LastIndexByte(content, '\n') + 1
+	opening := strings.TrimSpace(content[:firstEnd])
+	closing := strings.TrimSpace(content[lastStart:])
 	fence, ok := parseFence(opening)
-	closing := content[lines[len(lines)-1].start:lines[len(lines)-1].end]
 	if !ok || !isClosingFence(closing, fence) {
 		return "", "", "", textSpan{}, false
 	}
-
-	bodyStart := lines[0].end
-	if newline := strings.IndexByte(content[bodyStart:], '\n'); newline >= 0 {
-		bodyStart += newline + 1
-	}
-	bodyEnd := strings.LastIndex(content[:lines[len(lines)-1].start], "\n")
-	if bodyEnd < bodyStart {
-		bodyEnd = bodyStart
-	}
-	bodySpan := textSpan{start: bodyStart, end: bodyEnd}
-	return opening, closing, content[bodySpan.start:bodySpan.end], bodySpan, true
-}
-
-func splitCodeBodyToBudgetSpans(text string, budget int) []textSpan {
-	packed := splitLineAwareTextToBudgetSpans(text, budget)
-	if len(packed) == 0 {
-		return nil
-	}
-
-	spans := make([]textSpan, 0, len(packed))
-	start := 0
-	for index, span := range packed {
-		end := len(text)
-		if index+1 < len(packed) {
-			next := packed[index+1]
-			end = next.start
-			if newline := strings.LastIndex(text[span.end:next.start], "\n"); newline >= 0 {
-				end = span.end + newline + 1
-			}
-		}
-		spans = append(spans, textSpan{start: start, end: end})
-		start = end
-	}
-	return spans
-}
-
-func splitOversizeTableBlock(item block, budget int) []block {
-	lines := lineTextSpans(item.content)
-	if len(lines) < 3 {
-		return blocksFromSpans(item, splitLineAwareTextToBudgetSpans(item.content, budget), nil)
-	}
-
-	header := item.content[lines[0].start:lines[1].end]
-	separator := item.content[lines[1].start:lines[1].end]
-	bodyBudget := budget - estimateTokens(header)
-	if !isMarkdownTableSeparator(separator) {
-		return blocksFromSpans(item, splitLineAwareTextToBudgetSpans(item.content, budget), nil)
-	}
-	if bodyBudget < 1 {
-		return splitMarkdownTableFallback(item, lines, budget)
-	}
-
-	result := make([]block, 0, len(lines)-2)
-	pending := make([]textSpan, 0, len(lines)-2)
-	flushPending := func() {
-		if len(pending) == 0 {
-			return
-		}
-		spans := packTextSpans(item.content, pending, bodyBudget)
-		result = append(result, blocksFromSpans(item, spans, func(content string) string {
-			return header + "\n" + content
-		})...)
-		pending = nil
-	}
-
-	for _, row := range lines[2:] {
-		rowContent := item.content[row.start:row.end]
-		if estimateTokens(rowContent) <= bodyBudget {
-			pending = append(pending, row)
-			continue
-		}
-
-		flushPending()
-		cells := tableCellTextSpans(item.content, row)
-		emptyRow := formatMarkdownTableRow(make([]string, len(cells)))
-		cellBudget := bodyBudget - estimateTokens(emptyRow)
-		if len(cells) == 0 || cellBudget < 1 {
-			for _, part := range splitMarkdownTableCellToBudgetParts(rowContent, bodyBudget) {
-				span := textSpan{start: row.start + part.span.start, end: row.start + part.span.end}
-				partContent := part.content
-				result = append(result, blocksFromSpans(item, []textSpan{span}, func(string) string {
-					return header + "\n" + partContent
-				})...)
-			}
-			continue
-		}
-
-		for cellIndex, cell := range cells {
-			cellContent := item.content[cell.start:cell.end]
-			if cellContent == "" {
-				continue
-			}
-			for _, part := range splitMarkdownTableCellToBudgetParts(cellContent, cellBudget) {
-				span := textSpan{start: cell.start + part.span.start, end: cell.start + part.span.end}
-				values := make([]string, len(cells))
-				values[cellIndex] = part.content
-				rowPart := formatMarkdownTableRow(values)
-				result = append(result, blocksFromSpans(item, []textSpan{span}, func(string) string {
-					return header + "\n" + rowPart
-				})...)
-			}
-		}
-	}
-	flushPending()
-	if len(result) > 0 {
-		result[0].startOffset = item.startOffset + lines[0].start
-	}
-	return result
-}
-
-func splitMarkdownTableFallback(item block, lines []textSpan, budget int) []block {
-	result := make([]block, 0, len(lines))
-	for _, line := range lines {
-		lineContent := item.content[line.start:line.end]
-		for _, part := range splitMarkdownTableCellToBudgetParts(lineContent, budget) {
-			span := textSpan{start: line.start + part.span.start, end: line.start + part.span.end}
-			partContent := part.content
-			result = append(result, blocksFromSpans(item, []textSpan{span}, func(string) string {
-				return partContent
-			})...)
-		}
-	}
-	return result
+	bodyStart := firstEnd + 1
+	bodyEnd := max(bodyStart, lastStart-1)
+	span := textSpan{start: bodyStart, end: bodyEnd}
+	return opening, closing, content[span.start:span.end], span, true
 }
 
 func tableCellTextSpans(text string, row textSpan) []textSpan {
@@ -1014,14 +810,6 @@ func formatMarkdownTableRow(cells []string) string {
 	return "| " + strings.Join(cells, " | ") + " |"
 }
 
-func offsetTextSpans(spans []textSpan, offset int) []textSpan {
-	shifted := make([]textSpan, 0, len(spans))
-	for _, span := range spans {
-		shifted = append(shifted, textSpan{start: span.start + offset, end: span.end + offset})
-	}
-	return shifted
-}
-
 func isMarkdownTableSeparator(line string) bool {
 	line = strings.Trim(strings.TrimSpace(line), "|")
 	cells := strings.Split(line, "|")
@@ -1035,266 +823,6 @@ func isMarkdownTableSeparator(line string) bool {
 		}
 	}
 	return true
-}
-
-func splitLineAwareTextToBudgetSpans(text string, budget int) []textSpan {
-	lines := lineTextSpans(text)
-	if len(lines) > 1 {
-		return packTextSpans(text, lines, budget)
-	}
-	return splitTextToBudgetSpans(text, budget)
-}
-
-func lineTextSpans(text string) []textSpan {
-	spans := make([]textSpan, 0)
-	for start := 0; start < len(text); {
-		end := len(text)
-		if newline := strings.IndexByte(text[start:], '\n'); newline >= 0 {
-			end = start + newline
-		}
-		if content, span := trimTextSpan(text, start, end); content != "" {
-			spans = append(spans, span)
-		}
-		if end == len(text) {
-			break
-		}
-		start = end + 1
-	}
-	return spans
-}
-
-func listLineTextSpans(text string) []textSpan {
-	spans := make([]textSpan, 0)
-	for start := 0; start < len(text); {
-		end := len(text)
-		if newline := strings.IndexByte(text[start:], '\n'); newline >= 0 {
-			end = start + newline
-		}
-		raw := text[start:end]
-		if strings.TrimSpace(raw) != "" {
-			content := strings.TrimRightFunc(raw, unicode.IsSpace)
-			spans = append(spans, textSpan{start: start, end: start + len(content)})
-		}
-		if end == len(text) {
-			break
-		}
-		start = end + 1
-	}
-	return spans
-}
-
-func splitTextToBudgetSpans(text string, budget int) []textSpan {
-	content, whole := trimTextSpan(text, 0, len(text))
-	if content == "" {
-		return nil
-	}
-	if estimateTokens(content) <= budget {
-		return []textSpan{whole}
-	}
-
-	if units := paragraphTextSpans(text); len(units) > 1 {
-		return packTextSpans(text, units, budget)
-	}
-	if units := sentenceTextSpans(text); len(units) > 1 {
-		return packTextSpans(text, units, budget)
-	}
-	if units := wordTextSpans(text); len(units) > 1 {
-		return packTextSpans(text, units, budget)
-	}
-	return packTextSpans(text, runeTextSpans(text), budget)
-}
-
-func packTextSpans(text string, units []textSpan, budget int) []textSpan {
-	result := make([]textSpan, 0, len(units))
-	for start := 0; start < len(units); {
-		unitContent, unit := trimTextSpan(text, units[start].start, units[start].end)
-		if unitContent == "" {
-			start++
-			continue
-		}
-		if estimateTokens(unitContent) > budget {
-			for _, nested := range splitTextToBudgetSpans(unitContent, budget) {
-				result = append(result, textSpan{
-					start: unit.start + nested.start,
-					end:   unit.start + nested.end,
-				})
-			}
-			start++
-			continue
-		}
-
-		end := start + 1
-		chosen := unit
-		for end < len(units) {
-			candidateContent, candidate := trimTextSpan(text, unit.start, units[end].end)
-			if estimateTokens(candidateContent) > budget {
-				break
-			}
-			chosen = candidate
-			end++
-		}
-		result = append(result, chosen)
-		start = end
-	}
-	return result
-}
-
-func paragraphTextSpans(text string) []textSpan {
-	spans := make([]textSpan, 0)
-	start := 0
-	for start < len(text) {
-		separator := strings.Index(text[start:], "\n\n")
-		if separator < 0 {
-			if content, span := trimTextSpan(text, start, len(text)); content != "" {
-				spans = append(spans, span)
-			}
-			break
-		}
-		end := start + separator
-		if content, span := trimTextSpan(text, start, end); content != "" {
-			spans = append(spans, span)
-		}
-		start = end + 2
-		for start < len(text) && text[start] == '\n' {
-			start++
-		}
-	}
-	return spans
-}
-
-func sentenceTextSpans(text string) []textSpan {
-	spans := make([]textSpan, 0)
-	start := 0
-	for index, r := range text {
-		if !strings.ContainsRune(".!?。！？；;", r) {
-			continue
-		}
-		end := index + utf8.RuneLen(r)
-		if content, span := trimTextSpan(text, start, end); content != "" {
-			spans = append(spans, span)
-		}
-		start = end
-	}
-	if content, span := trimTextSpan(text, start, len(text)); content != "" {
-		spans = append(spans, span)
-	}
-	return spans
-}
-
-func wordTextSpans(text string) []textSpan {
-	spans := make([]textSpan, 0)
-	start := -1
-	for index, r := range text {
-		if unicode.IsSpace(r) {
-			if start >= 0 {
-				spans = append(spans, textSpan{start: start, end: index})
-				start = -1
-			}
-			continue
-		}
-		if start < 0 {
-			start = index
-		}
-	}
-	if start >= 0 {
-		spans = append(spans, textSpan{start: start, end: len(text)})
-	}
-	return spans
-}
-
-func runeTextSpans(text string) []textSpan {
-	spans := make([]textSpan, 0, utf8.RuneCountInString(text))
-	for index, r := range text {
-		spans = append(spans, textSpan{start: index, end: index + utf8.RuneLen(r)})
-	}
-	return spans
-}
-
-func splitMarkdownTableCellToBudgetSpans(text string, budget int) []textSpan {
-	spans := splitTextToBudgetSpans(text, budget)
-	// Whitespace-only text yields no spans. Every caller then has nothing to
-	// split, so return instead of slicing spans[1:] on an empty slice: that
-	// panicked inside the document worker and killed the process.
-	if len(spans) < 2 {
-		return spans
-	}
-	for _, span := range spans[1:] {
-		if span.start < len(text) && text[span.start] == '|' && isEscapedMarkdownDelimiter(text, span.start) {
-			return packTextSpans(text, markdownTableCellTextUnits(text), budget)
-		}
-	}
-	return spans
-}
-
-func splitMarkdownTableCellToBudgetParts(text string, budget int) []tableCellPart {
-	codeSpans := markdownInlineCodeSpans(text)
-	if len(codeSpans) == 0 {
-		return plainTableCellParts(text, 0, len(text), budget)
-	}
-
-	parts := make([]tableCellPart, 0)
-	cursor := 0
-	for _, code := range codeSpans {
-		parts = append(parts, plainTableCellParts(text, cursor, code.full.start, budget)...)
-		rawCode := text[code.full.start:code.full.end]
-		if estimateTokens(rawCode) <= budget {
-			parts = append(parts, tableCellPart{span: code.full, content: rawCode})
-		} else {
-			parts = append(parts, splitInlineCodeSpanToBudgetParts(text, code, budget)...)
-		}
-		cursor = code.full.end
-	}
-	parts = append(parts, plainTableCellParts(text, cursor, len(text), budget)...)
-	return parts
-}
-
-func plainTableCellParts(text string, start, end, budget int) []tableCellPart {
-	if start >= end {
-		return nil
-	}
-	content := text[start:end]
-	spans := splitMarkdownTableCellToBudgetSpans(content, budget)
-	parts := make([]tableCellPart, 0, len(spans))
-	for _, span := range spans {
-		shifted := textSpan{start: start + span.start, end: start + span.end}
-		parts = append(parts, tableCellPart{span: shifted, content: text[shifted.start:shifted.end]})
-	}
-	return parts
-}
-
-func splitInlineCodeSpanToBudgetParts(text string, code inlineCodeSpan, budget int) []tableCellPart {
-	body := text[code.body.start:code.body.end]
-	units := runeTextSpans(body)
-	parts := make([]tableCellPart, 0, len(units))
-	for start := 0; start < len(units); {
-		chosenEnd := start
-		chosenContent := ""
-		for end := start + 1; end <= len(units); end++ {
-			fragment := body[units[start].start:units[end-1].end]
-			decorated := protectInlineCodeFragment(fragment)
-			if estimateTokens(decorated) > budget {
-				break
-			}
-			chosenEnd = end
-			chosenContent = decorated
-		}
-		if chosenEnd == start {
-			chosenEnd = start + 1
-			chosenContent = body[units[start].start:units[start].end]
-		}
-		span := textSpan{
-			start: code.body.start + units[start].start,
-			end:   code.body.start + units[chosenEnd-1].end,
-		}
-		parts = append(parts, tableCellPart{span: span, content: chosenContent})
-		start = chosenEnd
-	}
-	if len(parts) == 0 {
-		return []tableCellPart{{span: code.full, content: text[code.full.start:code.full.end]}}
-	}
-	parts[0].span.start = code.full.start
-	parts[len(parts)-1].span.end = code.full.end
-	return parts
 }
 
 func protectInlineCodeFragment(fragment string) string {
@@ -1316,48 +844,6 @@ func protectInlineCodeFragment(fragment string) string {
 	}
 	fence := strings.Repeat("`", maxRun+1)
 	return fence + fragment + fence
-}
-
-func markdownInlineCodeSpans(text string) []inlineCodeSpan {
-	spans := make([]inlineCodeSpan, 0)
-	for index := 0; index < len(text); {
-		if text[index] != '`' || isEscapedMarkdownDelimiter(text, index) {
-			_, size := utf8.DecodeRuneInString(text[index:])
-			index += size
-			continue
-		}
-		runEnd := index + 1
-		for runEnd < len(text) && text[runEnd] == '`' {
-			runEnd++
-		}
-		openingLength := runEnd - index
-		closing := findClosingBacktickRun(text, runEnd, len(text), openingLength)
-		if closing < 0 {
-			index = runEnd
-			continue
-		}
-		spans = append(spans, inlineCodeSpan{
-			full: textSpan{start: index, end: closing + openingLength},
-			body: textSpan{start: runEnd, end: closing},
-		})
-		index = closing + openingLength
-	}
-	return spans
-}
-
-func markdownTableCellTextUnits(text string) []textSpan {
-	spans := make([]textSpan, 0, utf8.RuneCountInString(text))
-	for index := 0; index < len(text); {
-		if text[index] == '\\' && index+1 < len(text) && text[index+1] == '|' && isEscapedMarkdownDelimiter(text, index+1) {
-			spans = append(spans, textSpan{start: index, end: index + 2})
-			index += 2
-			continue
-		}
-		_, size := utf8.DecodeRuneInString(text[index:])
-		spans = append(spans, textSpan{start: index, end: index + size})
-		index += size
-	}
-	return spans
 }
 
 func trimTextSpan(text string, start int, end int) (string, textSpan) {
@@ -1482,13 +968,8 @@ func estimateTokens(text string) int {
 		return 0
 	}
 
-	fields := strings.Fields(text)
-	if len(fields) == 0 {
-		return utf8.RuneCountInString(text)/2 + 1
-	}
-
 	count := 0
-	for _, field := range fields {
+	for field := range strings.FieldsSeq(text) {
 		count += estimateFieldTokens(field)
 	}
 	return count

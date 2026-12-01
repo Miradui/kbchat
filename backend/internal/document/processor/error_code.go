@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"kbchat/backend/internal/document/limits"
 	"kbchat/backend/internal/document/ocr"
 	"kbchat/backend/internal/document/parser"
 	"kbchat/backend/internal/document/tableconfig"
@@ -12,7 +13,7 @@ import (
 )
 
 // The closed set written to documents.error_code. Kept in sync with the CHECK
-// constraint in migrations/043_document_pdf_ocr.sql -- adding a
+// constraint in migrations/051_document_resource_limits.sql -- adding a
 // value here without the migration makes every write of it fail.
 const (
 	// ErrorCodeUnsupportedType is part of the closed set but ClassifyError never
@@ -27,6 +28,7 @@ const (
 	ErrorCodeStorageFailed   = "storage_failed"
 	ErrorCodeCancelled       = "cancelled"
 	ErrorCodeInternal        = "internal"
+	ErrorCodeDocumentLimit   = "document_limit_exceeded"
 	ErrorCodeTableLimit      = "table_limit_exceeded"
 	ErrorCodeTableImport     = "table_import_invalid"
 	ErrorCodePDFLimit        = "pdf_limit_exceeded"
@@ -59,6 +61,8 @@ func ClassifyError(err error) string {
 		errors.Is(err, context.DeadlineExceeded),
 		errors.Is(err, repository.ErrDocumentJobCancelled):
 		return ErrorCodeCancelled
+	case errors.Is(err, limits.ErrExceeded):
+		return ErrorCodeDocumentLimit
 	case errors.Is(err, ocr.ErrUnavailable):
 		return ErrorCodeOCRUnavailable
 	case errors.Is(err, ocr.ErrTimeout):
@@ -95,7 +99,7 @@ func ClassifyError(err error) string {
 // Provider, storage-read and unrecognised failures stay retryable.
 func IsPermanent(err error) bool {
 	switch ClassifyError(err) {
-	case ErrorCodeEncodingInvalid, ErrorCodeCorruptFile, ErrorCodeEmptyContent, ErrorCodeTableLimit, ErrorCodeTableImport, ErrorCodePDFLimit, ErrorCodeOCRUnavailable, ErrorCodeOCRTimeout, ErrorCodeOCRFailed, ErrorCodeOCRLimit:
+	case ErrorCodeDocumentLimit, ErrorCodeEncodingInvalid, ErrorCodeCorruptFile, ErrorCodeEmptyContent, ErrorCodeTableLimit, ErrorCodeTableImport, ErrorCodePDFLimit, ErrorCodeOCRUnavailable, ErrorCodeOCRTimeout, ErrorCodeOCRFailed, ErrorCodeOCRLimit:
 		return true
 	case ErrorCodeStorageFailed:
 		return errors.Is(err, storage.ErrNotFound)

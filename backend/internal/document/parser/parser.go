@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ledongthuc/pdf"
+	"kbchat/backend/internal/document/limits"
 	"kbchat/backend/internal/document/ocr"
 )
 
@@ -90,7 +92,7 @@ func (p *DefaultParser) ParseDocument(path string, fileType string) (ParsedDocum
 		}
 		return parseTableBytes(content, fileType)
 	case "txt", "md":
-		content, err := os.ReadFile(path)
+		content, err := readTextFile(path)
 		if err != nil {
 			return ParsedDocument{}, err
 		}
@@ -110,7 +112,7 @@ func (p *DefaultParser) ParseDocument(path string, fileType string) (ParsedDocum
 		}
 		return document, nil
 	default:
-		content, err := os.ReadFile(path)
+		content, err := readTextFile(path)
 		if err != nil {
 			return ParsedDocument{}, err
 		}
@@ -134,6 +136,9 @@ func (p *DefaultParser) ParseBytes(content []byte, fileType string) (ParsedDocum
 	}
 	if fileType == "docx" {
 		return ParseDOCXBytes(content)
+	}
+	if len(content) > limits.MaxTextBytes {
+		return ParsedDocument{}, limits.ErrExceeded
 	}
 	if !utf8.Valid(content) {
 		return ParsedDocument{}, fmt.Errorf("parse %s: %w", fileType, ErrEncodingInvalid)
@@ -198,4 +203,37 @@ func collectPDFDocument(pageCount int, readPage func(pageNumber int) (string, er
 	}
 	summary.TextPages = len(segments)
 	return ParsedDocument{FileType: "pdf", Segments: segments, PDFTextSummary: summary}, nil
+}
+
+// readTextFile bounds allocation even if a file grows between stat and read.
+func readTextFile(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	content, err := io.ReadAll(io.LimitReader(file, limits.MaxTextBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(content) > limits.MaxTextBytes {
+		return nil, limits.ErrExceeded
+	}
+	return content, nil
+}
+
+// CheckTextLimit counts the actual table text used by the splitter, once.
+func CheckTextLimit(document ParsedDocument) error {
+	remaining := limits.MaxTextBytes
+	for _, segment := range document.Segments {
+		content := segment.Content
+		if segment.Table != nil {
+			content = segment.Table.Text()
+		}
+		if len(content) > remaining {
+			return limits.ErrExceeded
+		}
+		remaining -= len(content)
+	}
+	return nil
 }

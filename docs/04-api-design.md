@@ -1253,7 +1253,7 @@ pageSize
 }
 ```
 
-`errorCode` 是封闭集合，与 `backend/migrations/039_table_error_code.sql`
+`errorCode` 是封闭集合，与 `backend/migrations/051_document_resource_limits.sql`
 的 CHECK 约束一一对应：
 
 | 值 | 含义 |
@@ -1263,6 +1263,10 @@ pageSize
 | `encoding_invalid` | 文本编码不是合法 UTF-8 |
 | `empty_content` | 解析成功但没有可提取文字或数据行（如纯图片 PDF、空表或仅含表头） |
 | `table_limit_exceeded` | 表格数据、行列数或 XLSX 展开内容超出解析限制 |
+| `table_import_invalid` | 已保存的工作表、表头或列选择与文件不匹配 |
+| `pdf_limit_exceeded` | PDF页数、解析文本或序列化快照超过限制 |
+| `ocr_unavailable` / `ocr_timeout` / `ocr_failed` / `ocr_limit_exceeded` | OCR工具不可用、超时、识别失败或资源超限，具体恢复见错误码规范 |
+| `document_limit_exceeded` | 文档总解析文本、切片数或累计向量数据超过处理预算，需拆分文件 |
 | `embedding_failed` | 向量化调用失败，文件本身无问题 |
 | `storage_failed` | 读取对象存储失败 |
 | `cancelled` | 任务被取消 |
@@ -1271,7 +1275,7 @@ pageSize
 未失败的文档不返回 `errorCode`（`omitempty`）；019 之前记录的失败也没有该字段，客户端必须
 能回落到中性文案。
 
-`corrupt_file`、`encoding_invalid`、`empty_content`、`table_limit_exceeded` 以及对象已不存在的 `storage_failed` 是确定性失败，后台任务首次失败即终止，不消耗重试次数；其余失败按 worker 的重试次数与间隔重试，只在最终失败时写入 `errorCode`。
+`corrupt_file`、`encoding_invalid`、`empty_content`、`table_limit_exceeded`、`table_import_invalid`、`pdf_limit_exceeded`、上述OCR错误、`document_limit_exceeded` 以及对象已不存在的 `storage_failed` 均不自动重试，后台任务首次失败即终止；OCR可在修正文件或配置后手动重新处理。其余可重试失败按 worker 的次数与间隔重试，只在最终失败时写入 `errorCode`。资源超限保持 `status=failed`，不改变HTTP状态或字段；旧已发布索引保留，预算见 [RAG规范](05-rag-pipeline.md#文档处理总预算)。
 
 `isStale` 只是展示提示，不是判断：文档超过 `staleAfterDays` 没有更新即为 true。它**不影响
 检索**，过期文档照常被检索和引用。`staleAfterDays` 回显服务端阈值（`STALE_DOCUMENT_AFTER_DAYS`，

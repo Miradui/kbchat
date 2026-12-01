@@ -46,11 +46,16 @@ openssl rand -hex 32
 ./deploy/release.sh migrate 049_document_job_traceparent.sql
 # 若退役迁移尚未执行，审阅其删除个人模板正文的影响后再执行：
 # ./deploy/release.sh migrate 049_retire_personal_chat_features.sql
+# 仅在数据库已切换ParadeDB且尚缺050时执行：
+# ./deploy/release.sh migrate 050_paradedb_bm25.sql
+./deploy/release.sh migrate 051_document_resource_limits.sql
 ./deploy/release.sh doctor
 ./deploy/release.sh start
 ```
 
-最高编号049包含两份不同迁移；不能用“执行过049”代替完整文件记录。runner尚无迁移版本表，维护部署台账。禁止对已有库重放全部SQL；历史002会改变向量维度，049退役迁移会删除个人模板表。Embedding模型/维度切换不是普通启动配置变更，需按部署规范重建向量。
+当前最高迁移为051；049仍包含两份不同迁移，不能用“执行过049”代替完整文件记录。runner尚无迁移版本表，维护部署台账。禁止对已有库重放全部SQL；历史002会改变向量维度，049退役迁移会删除个人模板表。Embedding模型/维度切换不是普通启动配置变更，需按部署规范重建向量。
+
+上例要求数据库已支持当前扩展。旧pgvector安装到ParadeDB的切换不是`build`或`migrate`自动完成的操作，其完整升级/回退演练仍见 [发布待办](../docs/15-backlog.md#发布与验证)。已完成ParadeDB和050的环境，新增051只扩充文档错误CHECK集合，保留旧值与NULL；应用新程序前先执行缺失的051，启动会明确拒绝缺少该约束的数据库。
 
 ## 备份与恢复
 

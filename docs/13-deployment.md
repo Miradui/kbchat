@@ -245,6 +245,8 @@ cd /opt/rag/app/backend
 | 048 | `general`意图约束；缺少时启动拒绝 |
 | 049_document_job_traceparent | 保存文档任务父Trace上下文；缺列时启动拒绝 |
 | 049_retire_personal_chat_features | 退役个人模板表与分支请求编号，保留历史会话、来源、收藏和模型费用 |
+| 050_paradedb_bm25 | 要求已切换到预加载pg_search的ParadeDB；创建BM25索引，按数据量放宽迁移超时 |
+| 051_document_resource_limits | 扩展文档资源超限错误CHECK集合；新程序启动要求该值存在，不重处理历史文档 |
 
 当前dev有两份独立049迁移，沿用各分支已使用的完整文件名，runner不会按数字去重。按目标库记录分别补齐：只应用到047时先执行048；已执行退役049的本机库仍需追踪049，已执行追踪049的旧监控库仍需退役049。仅运行缺失项，备份并停止旧写入者后执行：
 
@@ -252,7 +254,12 @@ cd /opt/rag/app/backend
 ./bin/rag-migrate -migration 048_chat_message_general_intent.sql
 ./bin/rag-migrate -migration 049_document_job_traceparent.sql
 ./bin/rag-migrate -migration 049_retire_personal_chat_features.sql
+# 仅在已完成ParadeDB切换且尚缺050时执行：
+./bin/rag-migrate -migration 050_paradedb_bm25.sql -timeout 30m
+./bin/rag-migrate -migration 051_document_resource_limits.sql
 ```
+
+上述命令按目标台账仅选择缺失项。原pgvector镜像没有所需pg_search，不能仅执行050或直接依赖程序启动完成数据库切换；旧安装的完整切换/恢复及回退演练仍见 [发布待办](15-backlog.md#发布与验证)。已经完成ParadeDB与050的目标，停写备份后只需补齐051并验证生产启动。051可重复执行并保留旧错误记录。
 
 退役049会删除个人提问模板正文，回退须恢复对应备份及原结构；它不删除历史分支消息、来源链接、收藏备注或标题费用记录。
 

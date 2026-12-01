@@ -17,6 +17,7 @@ export type DocumentFailureCopy = {
 };
 
 const FAILURES: Record<DocumentErrorCode, DocumentFailureCopy> = {
+  document_limit_exceeded: { reason: '文档超出处理资源限制。', advice: '请拆分文件后重新上传；减少单份文档的内容或表格行数。', retryable: false },
   pdf_limit_exceeded: { reason: 'PDF 超出解析限制。', advice: '请拆分为最多 500 页、8 MiB 解析文本的文件后重新上传。', retryable: false },
   ocr_unavailable: { reason: '扫描 PDF 识别工具或语言包不可用。', advice: '请联系管理员检查 OCR 工具和语言包，配置完成后重新处理。', retryable: true },
   ocr_timeout: { reason: '扫描 PDF 识别超时。', advice: '请拆分文件或联系管理员调整识别时限后重新处理。', retryable: true },

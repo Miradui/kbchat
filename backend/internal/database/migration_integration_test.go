@@ -38,6 +38,15 @@ func TestPostgresMigrationsSatisfyStartupSchema(t *testing.T) {
 	if err := EnsureSchema(ctx, db); err != nil {
 		t.Fatalf("repeated trace context migration rejected: %v", err)
 	}
+	executeTestMigration(t, db, "043_document_pdf_ocr.sql")
+	if err := EnsureSchema(ctx, db); err == nil || !strings.Contains(err.Error(), "051_document_resource_limits.sql") {
+		t.Fatalf("expected missing resource error constraint to reject startup, got %v", err)
+	}
+	executeTestMigration(t, db, "051_document_resource_limits.sql")
+	executeTestMigration(t, db, "051_document_resource_limits.sql")
+	if err := EnsureSchema(ctx, db); err != nil {
+		t.Fatalf("repeated resource limit migration rejected: %v", err)
+	}
 	// An old intent constraint must still fail before any model call can occur.
 	executeTestMigration(t, db, "018_chat_message_intent_and_retrieval_query.sql")
 	if err := EnsureSchema(ctx, db); err == nil || !strings.Contains(err.Error(), "048_chat_message_general_intent.sql") {
