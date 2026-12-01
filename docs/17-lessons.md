@@ -42,3 +42,10 @@
 - 处理：从固定提交的英文feature-gate数据和中文翻译资源展开语义并记录依赖哈希；独立YAML解析核对93份实际gate依赖，140处状态及三类第三方声明一致。跨文档题明确加入第二篇独有且题面要求的事实，随后补审通过。
 - 出处：[数据集说明](../benchmarks/datasets/kubernetes-zh-200/README.md)、[清洗器](../benchmarks/build_kubernetes.py)、[语料回归](../benchmarks/tests/test_kubernetes_dataset.py)；审查与冻结快照在`output/evals-scale-20261125/`。
 - Seen **1×**：2026-11-25 / EVALS-SCALE-003。重建一致与锚点匹配只能证明结构和内容身份，不能单独证明清洗保真或题目难度；未晋升常驻规则。
+
+## LES-006：日期窗口测试必须固定夹具与查询的同一时钟
+
+- 事件：2026-12-01 的OPT-BATCH1-001全量回归在UTC03时发现 `TestListKnowledgeGapsSeparatesTheThreeFailureModes` 失败，期望1条模型拒答而实际0条。夹具把记录设为当前时间前4小时，月初该记录属于上月，产品按本月窗口排除符合合同。
+- 处理：六个同族测试在 `testing/synctest` 中统一时间并推进到月首中午，原样本和断言不变；在bubble结束前清理SQLite连接，生产查询未修改。修复前目标失败，修复后相关race、全量后端及独立18次定向执行通过。
+- 证据：[本批验收](14-verification.md#opt-batch1-001第一批可靠性修复与工程整理2026-12-01)、[测试时钟](../backend/internal/service/chat_knowledge_gap_category_test.go)，日志在 `output/opt-batch1-20261201/month-test/`。
+- Seen **1×**：2026-12-01 / OPT-BATCH1-001；未晋升新的常驻规则。
