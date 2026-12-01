@@ -15,10 +15,12 @@ import {
   listKnowledgeBaseTags,
   listKnowledgeBases,
   reprocessDocument,
+  updateDocument,
   updateKnowledgeBase,
   uploadDocument,
 } from '../../api/resources';
 import { ApiError } from '../../api/client';
+import { tokenStore } from '../../store/tokenStore';
 import { renderWithRouter } from '../../test/render';
 import type { DocumentCountsResponse, DocumentItem, KnowledgeBase } from '../../types/api';
 import { DocumentImportContext } from './DocumentImportContext';
@@ -73,6 +75,7 @@ vi.mock('../../api/resources', () => ({
   recordKnowledgeBaseView: vi.fn().mockResolvedValue(undefined),
   replaceDocument: vi.fn(),
   reprocessDocument: vi.fn(),
+  updateDocument: vi.fn(),
   updateKnowledgeBase: vi.fn(),
   uploadDocument: vi.fn(),
   uploadGlobalDocument: vi.fn(),
@@ -83,14 +86,17 @@ vi.mock('./DocumentDetailDrawer', () => ({
     chunkId,
     documentId,
     onClose,
+    onChanged,
   }: {
     chunkId?: string;
     documentId: string;
     onClose: () => void;
+    onChanged?: () => void;
   }) => (
     <section aria-label="文档来源" role="dialog">
       <output>{documentId}:{chunkId ?? ''}</output>
       <button type="button" onClick={onClose}>关闭来源</button>
+      <button type="button" onClick={() => { onChanged?.(); onClose(); }}>模拟详情删除完成</button>
     </section>
   ),
 }));
@@ -1040,5 +1046,137 @@ describe('DocumentsPage capability gating', () => {
     expect(within(menu).getByRole('menuitem', { name: '编辑知识库' })).toBeInTheDocument();
     // Deleting is the owner's alone, so the item is absent rather than disabled.
     expect(within(menu).queryByRole('menuitem', { name: '删除知识库' })).not.toBeInTheDocument();
+  });
+});
+
+
+describe('document refresh recovery', () => {
+  it.each(['list', 'counts'] as const)('keeps %s refresh failure when successful detail deletion closes the drawer', async (failed) => {
+    documentListMocks.primary.mockResolvedValue({ items: [{ ...uploadedDocument, status: 'completed' }] });
+    const pending = deferred<never>();
+    const user = userEvent.setup();
+    renderPage('/knowledge-bases/kb1/documents?documentId=doc1&chunkId=chunk1');
+    await screen.findByText('handbook.pdf');
+    if (failed === 'list') documentListMocks.primary.mockReturnValueOnce(pending.promise);
+    else documentListMocks.counts.mockReturnValueOnce(pending.promise);
+    await user.click(await screen.findByRole('button', { name: '模拟详情删除完成' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '文档来源' })).not.toBeInTheDocument());
+    expect(screen.getByLabelText('当前位置')).not.toHaveTextContent('documentId');
+    await act(async () => { pending.reject(new Error('offline')); });
+    expect(await screen.findByText(/操作已成功，但.*刷新失败/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '重试刷新' }));
+    await waitFor(() => expect(screen.queryByText(/操作已成功，但.*刷新失败/)).not.toBeInTheDocument());
+  });
+
+  it('lets a slow poll complete across several polling periods', async () => {
+    let poll: (() => void) | undefined;
+    const timerHandle = setInterval(() => undefined, 300000);
+    window.clearInterval(timerHandle);
+    vi.spyOn(window, 'setInterval').mockImplementation((handler, timeout) => {
+      if (timeout === 3000) poll = handler as () => void;
+      return timerHandle;
+    });
+    const pending = deferred<{ items: DocumentItem[] }>();
+    documentListMocks.primary.mockResolvedValueOnce({ items: [uploadedDocument] }).mockReturnValue(pending.promise);
+    const counts = deferred<DocumentCountsResponse>();
+    documentListMocks.counts.mockResolvedValueOnce({ total: 1, processing: 1, completed: 0, failed: 0 }).mockReturnValue(counts.promise);
+    renderPage();
+    await screen.findByText('handbook.pdf');
+    await waitFor(() => expect(poll).toBeTypeOf('function'));
+    act(() => { poll?.(); poll?.(); poll?.(); });
+    expect(documentListMocks.primary).toHaveBeenCalledTimes(2);
+    expect(documentListMocks.counts).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      pending.resolve({ items: [{ ...uploadedDocument, filename: 'finished.pdf', status: 'completed' }] });
+      counts.resolve({ total: 1, processing: 0, completed: 1, failed: 0 });
+    });
+    expect(await screen.findByText('finished.pdf')).toBeInTheDocument();
+  });
+
+  it.each(['list', 'counts'] as const)('retries only reads when deletion succeeds but %s refresh fails', async (failed) => {
+    documentListMocks.primary.mockResolvedValue({ items: [{ ...uploadedDocument, status: 'completed' }] });
+    vi.mocked(deleteDocument).mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderPage();
+    await clickDocumentAction(user, uploadedDocument.filename, '删除');
+    if (failed === 'list') documentListMocks.primary.mockRejectedValueOnce(new Error('offline'));
+    else documentListMocks.counts.mockRejectedValueOnce(new Error('offline'));
+    await user.click(within(screen.getByRole('dialog', { name: '删除文档' })).getByRole('button', { name: '删除' }));
+    expect(await screen.findByText(/操作已成功，但.*刷新失败/)).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '删除文档' })).not.toBeInTheDocument();
+    expect(screen.queryByText('文档删除失败')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '重试刷新' }));
+    await waitFor(() => expect(screen.queryByText(/操作已成功，但.*刷新失败/)).not.toBeInTheDocument());
+    expect(deleteDocument).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['leave', 'scope', 'account'] as const)('ignores late refresh failure after %s changes', async (change) => {
+    documentListMocks.primary.mockResolvedValue({ items: [{ ...uploadedDocument, status: 'completed' }] });
+    vi.mocked(deleteDocument).mockResolvedValue(undefined);
+    const pending = deferred<{ items: DocumentItem[] }>();
+    const user = userEvent.setup();
+    renderPage();
+    await clickDocumentAction(user, uploadedDocument.filename, '删除');
+    documentListMocks.primary.mockReturnValueOnce(pending.promise);
+    await user.click(within(screen.getByRole('dialog', { name: '删除文档' })).getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(documentListMocks.primary).toHaveBeenCalledTimes(2));
+    if (change === 'leave') await user.click(screen.getByRole('button', { name: '离开文档页' }));
+    else if (change === 'scope') await user.click(screen.getByRole('button', { name: '切换到产品库路由' }));
+    else act(() => tokenStore.setToken('next-account'));
+    await act(async () => { pending.reject(new Error('offline')); });
+    expect(screen.queryByText(/操作已成功，但.*刷新失败/)).not.toBeInTheDocument();
+  });
+});
+
+
+describe('document refresh paths', () => {
+  it.each(['rename', 'reprocess'] as const)('retains successful %s feedback when refresh fails', async (action) => {
+    documentListMocks.primary.mockResolvedValue({ items: [{ ...uploadedDocument, status: 'completed' }] });
+    vi.mocked(reprocessDocument).mockResolvedValue(uploadedDocument);
+    vi.mocked(updateDocument).mockResolvedValue(uploadedDocument);
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('handbook.pdf');
+    documentListMocks.counts.mockRejectedValueOnce(new Error('offline'));
+    await clickDocumentAction(user, uploadedDocument.filename, action === 'rename' ? '重命名' : '重新处理');
+    if (action === 'rename') {
+      const dialog = screen.getByRole('dialog', { name: '重命名文档' });
+      await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    }
+    expect(await screen.findByText('操作已成功，但文档统计刷新失败。请重试刷新，无需重复操作。')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '重命名文档' })).not.toBeInTheDocument();
+    expect(screen.queryByText('文档重处理失败')).not.toBeInTheDocument();
+    expect(screen.queryByText('文档重命名失败')).not.toBeInTheDocument();
+  });
+
+  it('keeps failed polling silent and preserves the cached list', async () => {
+    let poll: (() => void) | undefined;
+    const timerHandle = setInterval(() => undefined, 300000);
+    window.clearInterval(timerHandle);
+    vi.spyOn(window, 'setInterval').mockImplementation((handler, timeout) => {
+      if (timeout === 3000) poll = handler as () => void;
+      return timerHandle;
+    });
+    documentListMocks.primary.mockResolvedValueOnce({ items: [uploadedDocument] }).mockRejectedValue(new Error('offline'));
+    renderPage();
+    await screen.findByText('handbook.pdf');
+    await waitFor(() => expect(poll).toBeTypeOf('function'));
+    await act(async () => { poll?.(); });
+    expect(screen.getByText('handbook.pdf')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('reports a manual refresh failure without claiming an operation succeeded', async () => {
+    documentListMocks.primary.mockResolvedValue({ items: [{ ...uploadedDocument, status: 'completed' }] });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('handbook.pdf');
+    documentListMocks.primary.mockRejectedValueOnce(new Error('offline'));
+    documentListMocks.counts.mockRejectedValueOnce(new Error('offline'));
+    await user.click(screen.getByRole('button', { name: '更多文档操作' }));
+    await user.click(screen.getByRole('menuitem', { name: '刷新列表' }));
+    expect(await screen.findByText('文档列表和统计刷新失败。请重试刷新。')).toBeInTheDocument();
+    expect(screen.queryByText(/操作已成功/)).not.toBeInTheDocument();
+    expect(screen.getByText('handbook.pdf')).toBeInTheDocument();
   });
 });

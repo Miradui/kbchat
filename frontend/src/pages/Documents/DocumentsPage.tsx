@@ -1,6 +1,6 @@
 import { Ban, FileText, FileType, PencilLine, RotateCw, Trash2, Upload, X } from 'lucide-react';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import {
   batchDeleteDocuments,
@@ -27,6 +27,7 @@ import { useKnowledgeBaseOptions } from '../../hooks/useKnowledgeBaseOptions';
 import { IconButton } from '../../components/ui/IconButton';
 import { OverflowMenu } from '../../components/ui/OverflowMenu';
 import { Pagination } from '../../components/ui/Pagination';
+import { tokenStore } from '../../store/tokenStore';
 import { useEntityMutation } from '../../hooks/useEntityMutation';
 import { useSystemCapabilities } from '../../hooks/useSystemCapabilities';
 import { AppShell } from '../../layouts/AppShell';
@@ -109,11 +110,16 @@ function ScopedDocuments({ children }: { children: React.ReactNode }) {
 
 function DocumentsBody({ scopeKnowledgeBaseId }: { scopeKnowledgeBaseId?: string }) {
   const toast = useToast();
+  const location = useLocation();
+  const operationContext = useMemo(() => ({ locationKey: location.key, scopeKnowledgeBaseId }), [location.key, scopeKnowledgeBaseId]);
+  const currentOperationContext = useRef(operationContext);
+  currentOperationContext.current = operationContext;
+  const renderRevision = tokenStore.getRevision();
   const imports = useDocumentImports();
   const observedImportVersion = useRef(imports?.changeVersion ?? 0);
   const mutation = useEntityMutation();
   const list = useDocumentList(scopeKnowledgeBaseId);
-  const { items, total, counts, loading, error, filters, activeFilterCount, refresh, setFilter } = list;
+  const { items, total, counts, loading, error, filters, activeFilterCount, refresh, refreshError, refreshing, setFilter } = list;
   const { upload } = useSystemCapabilities();
 
   const knowledgeBaseOptions = useKnowledgeBaseOptions();
@@ -167,7 +173,7 @@ function DocumentsBody({ scopeKnowledgeBaseId }: { scopeKnowledgeBaseId?: string
   useEffect(() => {
     if (!imports?.changeVersion || observedImportVersion.current === imports.changeVersion) return;
     observedImportVersion.current = imports.changeVersion;
-    void refresh();
+    void refresh(true);
   }, [imports?.changeVersion, refresh]);
 
   useEffect(() => { setGuidanceDismissed(false); }, [imports?.lastBatch?.id]);
@@ -231,8 +237,9 @@ function DocumentsBody({ scopeKnowledgeBaseId }: { scopeKnowledgeBaseId?: string
     setGuidanceDismissed(false);
   }
 
-  function isCurrentOperation(operationScope: string | undefined) {
-    return mountedRef.current && scopeRef.current === operationScope;
+  function isCurrentOperation(operationScope: string | undefined, operationRevision = renderRevision) {
+    return mountedRef.current && scopeRef.current === operationScope
+      && currentOperationContext.current === operationContext && tokenStore.getRevision() === operationRevision;
   }
 
   function openDetail(documentId: string) {
@@ -262,15 +269,16 @@ function DocumentsBody({ scopeKnowledgeBaseId }: { scopeKnowledgeBaseId?: string
     onSuccess?: () => void,
   ) {
     const operationScope = scopeKnowledgeBaseId;
+    const operationRevision = tokenStore.getRevision();
     await mutation.run(mutationKey(key), async () => {
       try {
         await action();
-        if (!isCurrentOperation(operationScope)) return;
+        if (!isCurrentOperation(operationScope, operationRevision)) return;
         onSuccess?.();
         toast.success(success);
-        await refresh();
+        await refresh(true);
       } catch (caught) {
-        if (isCurrentOperation(operationScope)) {
+        if (isCurrentOperation(operationScope, operationRevision)) {
           toast.error(getErrorMessage(caught, failure));
         }
       }
@@ -356,6 +364,14 @@ function DocumentsBody({ scopeKnowledgeBaseId }: { scopeKnowledgeBaseId?: string
         scopeKnowledgeBaseId={scopeKnowledgeBaseId}
         setFilter={setFilter}
       />
+
+      {refreshError && (
+        <ErrorState
+          title="刷新未完成"
+          description={refreshError}
+          action={<Button disabled={refreshing} variant="secondary" onClick={() => void refresh()}>重试刷新</Button>}
+        />
+      )}
 
       {importBatch && !guidanceDismissed && (importBatch.documents.length > 0 || (importBatch.pendingItems?.length ?? 0) > 0) && (
         <div aria-label="导入结果" className="doc-guidance" role="status">
@@ -574,17 +590,18 @@ function DocumentsBody({ scopeKnowledgeBaseId }: { scopeKnowledgeBaseId?: string
           onConfirm={() => {
             const ids = deleteIds;
             const operationScope = scopeKnowledgeBaseId;
+            const operationRevision = tokenStore.getRevision();
             void mutation.run(mutationKey('delete'), async () => {
               try {
                 if (ids.length === 1) await deleteDocument(ids[0]);
                 else await batchDeleteDocuments(ids);
-                if (!isCurrentOperation(operationScope)) return;
+                if (!isCurrentOperation(operationScope, operationRevision)) return;
                 setDeleteIds(null);
                 setSelectedIds([]);
                 toast.success('文档已移入回收站');
-                await refresh();
+                await refresh(true);
               } catch (caught) {
-                if (isCurrentOperation(operationScope)) {
+                if (isCurrentOperation(operationScope, operationRevision)) {
                   setDeleteError(getErrorMessage(caught, '文档删除失败'));
                 }
               }
@@ -606,15 +623,16 @@ function DocumentsBody({ scopeKnowledgeBaseId }: { scopeKnowledgeBaseId?: string
           onSubmit={(filename) => {
             const target = renameTarget;
             const operationScope = scopeKnowledgeBaseId;
+            const operationRevision = tokenStore.getRevision();
             void mutation.run(mutationKey('rename'), async () => {
               try {
                 await updateDocument(target.id, { filename });
-                if (!isCurrentOperation(operationScope)) return;
+                if (!isCurrentOperation(operationScope, operationRevision)) return;
                 setRenameTarget(null);
                 toast.success('文档已重命名');
-                await refresh();
+                await refresh(true);
               } catch (caught) {
-                if (isCurrentOperation(operationScope)) {
+                if (isCurrentOperation(operationScope, operationRevision)) {
                   setRenameError(getErrorMessage(caught, '文档重命名失败'));
                 }
               }
@@ -629,13 +647,13 @@ function DocumentsBody({ scopeKnowledgeBaseId }: { scopeKnowledgeBaseId?: string
           documentId={detailId}
           knowledgeBaseId={scopeKnowledgeBaseId}
           knowledgeBaseName={items.find((item) => item.id === detailId)?.knowledgeBaseName}
-          onChanged={() => void refresh()}
+          onChanged={() => void refresh(true)}
           onClose={closeDetail}
         />
       )}
 
       {recycleOpen && (
-        <DocumentRecycleBinDrawer onChanged={() => void refresh()} onClose={() => setRecycleOpen(false)} />
+        <DocumentRecycleBinDrawer onChanged={() => void refresh(true)} onClose={() => setRecycleOpen(false)} />
       )}
 
       {!imports && importOpen && <Suspense fallback={null}><LazyDocumentImportDialog
@@ -645,7 +663,7 @@ function DocumentsBody({ scopeKnowledgeBaseId }: { scopeKnowledgeBaseId?: string
         onBatchComplete={(documents) => {
           if (!isCurrentOperation(scopeKnowledgeBaseId)) return undefined;
           watchImport(documents);
-          return refresh();
+          return refresh(true);
         }}
         onClose={() => setImportOpen(false)}
         onReplace={replaceDocument}
