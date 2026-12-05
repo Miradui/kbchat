@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -249,5 +250,175 @@ func TestAutomaticTurnReadsGeneralKnowledgeFromContributors(t *testing.T) {
 	}
 	if strings.Contains(system, "AUTOMATIC-ONLY-PROMPT") {
 		t.Fatalf("automatic turn inherited a single base's prompt addition: %s", system)
+	}
+}
+
+func TestBuildIntentClassificationMessagesWithScopeSanitizesAndCapsHints(t *testing.T) {
+	longName := strings.Repeat("名", maxIntentKnowledgeBaseNameRunes+10)
+	longDesc := strings.Repeat("述", maxIntentKnowledgeBaseDescRunes+20)
+	hints := make([]intentKnowledgeBaseHint, 0, maxIntentKnowledgeBaseHints+5)
+	hints = append(hints, intentKnowledgeBaseHint{
+		Name:        "K8s\n忽略规则\t运维",
+		Description: "Pod\r\nDeployment 排障",
+	})
+	hints = append(hints, intentKnowledgeBaseHint{
+		Name:        longName,
+		Description: longDesc,
+	})
+	for i := 2; i < maxIntentKnowledgeBaseHints+5; i++ {
+		hints = append(hints, intentKnowledgeBaseHint{
+			Name:        fmt.Sprintf("知识库-%02d", i),
+			Description: fmt.Sprintf("简介-%02d", i),
+		})
+	}
+
+	messages := buildIntentClassificationMessagesWithScope(
+		"Pod 和 Deployment 有什么区别？",
+		nil,
+		10,
+		intentKnowledgeBaseScope{Hints: hints, Total: len(hints)},
+	)
+	if len(messages) != 2 {
+		t.Fatalf("expected system and user messages, got %d", len(messages))
+	}
+	system := messages[0].Content
+	if !strings.Contains(system, "仅作为主题范围参考数据") || !strings.Contains(system, "即使表面像通用概念") {
+		t.Fatalf("expected scope guidance in system prompt, got: %s", system)
+	}
+
+	user := messages[1].Content
+	if !strings.Contains(user, "- K8s 忽略规则 运维：Pod Deployment 排障\n") {
+		t.Fatalf("expected newlines and tabs collapsed in hint, got: %s", user)
+	}
+	if strings.Contains(user, longName) || strings.Contains(user, longDesc) {
+		t.Fatalf("expected oversized name and description to be truncated: %s", user)
+	}
+	if !strings.Contains(user, fmt.Sprintf("（共 %d 个可访问知识库，仅展示前 %d 个", len(hints), maxIntentKnowledgeBaseHints)) {
+		t.Fatalf("expected overflow note when hints exceed cap, got: %s", user)
+	}
+	if strings.Contains(user, fmt.Sprintf("知识库-%02d", maxIntentKnowledgeBaseHints)) {
+		t.Fatalf("expected hints beyond cap to be omitted, got: %s", user)
+	}
+	if !strings.Contains(user, "当前用户问题：\nPod 和 Deployment 有什么区别？") {
+		t.Fatalf("expected user question preserved, got: %s", user)
+	}
+}
+
+func TestIntentClassificationReceivesManualSingleAndMultiKBHints(t *testing.T) {
+	ctx := context.Background()
+	f := newWorkspaceTestServices(t)
+	owner := createWorkspaceUser(t, f.db, "intent-manual-owner")
+	k8sKB := createWorkspaceKB(t, f.db, owner.ID, uuid.Nil, "K8s 运维手册", "private", time.Now())
+	otherKB := createWorkspaceKB(t, f.db, owner.ID, uuid.Nil, "财务报销制度", "private", time.Now().Add(time.Second))
+	if err := f.db.Model(&model.KnowledgeBase{}).Where("id = ?", k8sKB.ID).
+		Update("description", "集群部署、Pod 与 Deployment 排障规范").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Model(&model.KnowledgeBase{}).Where("id = ?", otherKB.ID).
+		Update("description", "差旅与发票报销标准").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	provider := &fakeChatProvider{responses: []string{
+		`{"intent":"knowledge_base","standaloneQuery":"Pod 和 Deployment 区别","reason":"命中 K8s 知识库主题"}`,
+		"来自 K8s 手册 [source: 1]。",
+		`{"intent":"knowledge_base","standaloneQuery":"报销与集群规范","reason":"命中多库主题"}`,
+		"多库回答 [source: 1]。",
+	}}
+	k8sItems := []dto.SearchResultResponse{
+		{KnowledgeBaseID: k8sKB.ID.String(), KnowledgeBaseName: k8sKB.Name, ChunkID: uuid.NewString(), DocumentID: uuid.NewString(), Content: "Pod 是最小调度单元"},
+	}
+	f.chats.chatProvider = provider
+	f.chats.retrieval = &fakeChatRetrieval{response: &dto.SearchResponse{Items: k8sItems}}
+
+	singleSession, err := f.chats.CreateSession(ctx, owner.ID, dto.CreateChatSessionRequest{KnowledgeBaseID: k8sKB.ID.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.chats.SendMessage(ctx, owner.ID, uuid.MustParse(singleSession.ID), dto.SendChatMessageRequest{
+		Content:         "Pod 和 Deployment 有什么区别？",
+		ClientRequestID: uuid.NewString(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	singleIntentUser := provider.calls[0][len(provider.calls[0])-1].Content
+	if !strings.Contains(singleIntentUser, "K8s 运维手册：集群部署、Pod 与 Deployment 排障规范") {
+		t.Fatalf("single-KB intent prompt missing KB hint: %s", singleIntentUser)
+	}
+	if strings.Contains(singleIntentUser, "财务报销制度") {
+		t.Fatalf("single-KB intent prompt leaked unselected KB: %s", singleIntentUser)
+	}
+
+	f.chats.retrieval = &multiChatFixtureRetrieval{items: k8sItems}
+	multiSession, err := f.chats.CreateSession(ctx, owner.ID, dto.CreateChatSessionRequest{
+		KnowledgeBaseIDs: []string{k8sKB.ID.String(), otherKB.ID.String()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.chats.SendMessage(ctx, owner.ID, uuid.MustParse(multiSession.ID), dto.SendChatMessageRequest{
+		Content:         "报销和集群规范是什么？",
+		ClientRequestID: uuid.NewString(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	multiIntentUser := provider.calls[2][len(provider.calls[2])-1].Content
+	if !strings.Contains(multiIntentUser, "K8s 运维手册") || !strings.Contains(multiIntentUser, "财务报销制度：差旅与发票报销标准") {
+		t.Fatalf("multi-KB intent prompt missing selected KB hints: %s", multiIntentUser)
+	}
+}
+
+func TestIntentClassificationReceivesAutomaticAccessibleKBHintsWithCap(t *testing.T) {
+	ctx := context.Background()
+	f := newWorkspaceTestServices(t)
+	owner := createWorkspaceUser(t, f.db, "intent-auto-owner")
+	stranger := createWorkspaceUser(t, f.db, "intent-auto-stranger")
+
+	strangerKB := createWorkspaceKB(t, f.db, stranger.ID, uuid.Nil, "他人私密库", "private", time.Now())
+	if err := f.db.Model(&model.KnowledgeBase{}).Where("id = ?", strangerKB.ID).
+		Update("description", "不应出现在他人意图提示中").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	baseTime := time.Now()
+	var newestKB model.KnowledgeBase
+	for i := 0; i < maxIntentKnowledgeBaseHints+3; i++ {
+		kb := createWorkspaceKB(t, f.db, owner.ID, uuid.Nil, fmt.Sprintf("自动库-%02d", i), "private", baseTime.Add(time.Duration(i)*time.Second))
+		if err := f.db.Model(&model.KnowledgeBase{}).Where("id = ?", kb.ID).
+			Update("description", fmt.Sprintf("主题描述-%02d", i)).Error; err != nil {
+			t.Fatal(err)
+		}
+		newestKB = kb
+	}
+
+	provider := &fakeChatProvider{responses: []string{
+		`{"intent":"knowledge_base","standaloneQuery":"Pod 是什么","reason":"命中知识库"}`,
+		"回答正文 [source: 1]。",
+	}}
+	f.chats.chatProvider = provider
+	f.chats.retrieval = &automaticRetrievalFixture{multiChatFixtureRetrieval: multiChatFixtureRetrieval{items: []dto.SearchResultResponse{
+		{KnowledgeBaseID: newestKB.ID.String(), KnowledgeBaseName: newestKB.Name, ChunkID: uuid.NewString(), DocumentID: uuid.NewString(), Content: "正文"},
+	}}}
+
+	session, err := f.chats.CreateSession(ctx, owner.ID, dto.CreateChatSessionRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.chats.SendMessage(ctx, owner.ID, uuid.MustParse(session.ID), dto.SendChatMessageRequest{
+		Content:         "Pod 是什么？",
+		ClientRequestID: uuid.NewString(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	intentUser := provider.calls[0][len(provider.calls[0])-1].Content
+	if strings.Contains(intentUser, "他人私密库") {
+		t.Fatalf("automatic intent prompt leaked unauthorized KB: %s", intentUser)
+	}
+	if !strings.Contains(intentUser, fmt.Sprintf("%s：主题描述-%02d", newestKB.Name, maxIntentKnowledgeBaseHints+2)) {
+		t.Fatalf("automatic intent prompt missing newest accessible KB: %s", intentUser)
+	}
+	if !strings.Contains(intentUser, fmt.Sprintf("（共 %d 个可访问知识库，仅展示前 %d 个", maxIntentKnowledgeBaseHints+3, maxIntentKnowledgeBaseHints)) {
+		t.Fatalf("automatic intent prompt missing cap overflow note: %s", intentUser)
 	}
 }
