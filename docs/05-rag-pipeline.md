@@ -305,7 +305,7 @@ fusionScore = Σ 1 / (k + rank_i)    其中 rank_i 为该 chunk 在第 i 路中�
 1. Rerank 输入只能是本轮召回的 TopN chunks：关键词召回开启时为融合后的 TopN，关闭时为向量召回的 TopN。
 2. Rerank 输出必须映射回原始 chunk。
 3. 最终结果按 `rerankScore` 降序排序。
-4. 进入 Prompt 的 chunks 数量为 `rerankTopK`。
+4. 进入 Prompt 的 chunks 数量为 `rerankTopK`。当 `RETRIEVAL_MAX_CHUNKS_PER_DOC > 0`（默认 `2`）时，截断 TopK 采用两阶段单文档多样性上限：首轮每篇文档最多占 N 席以防止单一长文档挤掉跨文档依据，若仍不足 `rerankTopK` 则按原分数顺序从剩余达标候选中回填，保证单文档问答不损失有效依据。
 5. citations 只能来自进入 Prompt 的 chunks。
 6. Rerank 成功时按 `rerankScore >= scoreThreshold` 过滤；关闭或 fallback 时按 `vectorScore`（关键词召回关闭）或 `fusionScore`（关键词召回开启）过滤，见“混合召回与融合”的阈值语义。
 
@@ -357,7 +357,7 @@ Content-Type: application/json
 
 自动模式采用内容检索选择来源库；后续问题可命中不同库，新增授权库从下一轮加入，失去权限但从未成为历史依赖的库被排除。来源库进入 Prompt 前保守登记为会话依赖；首选库和历次来源的撤权/删除仍使整段会话不可访问，防止借动态换库读取旧内容。幂等重试回放已保存结果，不重新选库；编辑和重生成重新检索。
 
-目前逐库顺序召回，数据库查询量随可访问库数量增加；候选合并在内存中完成。大规模库数量的延迟/内存基准尚未验证，未来可改为数据库内授权过滤的全局查询；不影响当前权限与引用合同。
+目前多库向量召回采用受控并发（单次检索最多 4 个并发协程）并按库 ID 规范顺序聚合，候选合并在内存中完成。大规模库数量的延迟/内存基准尚未验证，未来可改为数据库内授权过滤的全局查询；不影响当前权限与引用合同。
 
 ## 多轮上下文规则
 
@@ -402,7 +402,8 @@ Content-Type: application/json
    - 原文历史条数上限由 `CHAT_HISTORY_LIMIT`（默认 `10`）控制，同时受 `CHAT_HISTORY_TOKEN_BUDGET`（默认 `2400`）约束；单条超长历史在回答阶段按 800 token 首尾保留截断，避免单条长日志挤空整个窗口。
    - **意图分类阶段**使用更紧的 `CHAT_INTENT_HISTORY_TOKEN_BUDGET`（默认 `800`），最多保留最近 6 条且单条上限 200 token，降低首字串行延迟。
    - **知识库回答阶段**遵循**知识片段优先**：在 `CHAT_CONTEXT_TOKEN_BUDGET`（默认 `6000`）内先完整保留系统规则、当前问题与本轮 TopK 知识片段，剩余预算再分配给滚动摘要与最近历史。
-   - **滚动摘要**：启用 `CHAT_SUMMARY_ENABLED=true` 时，当超出回答历史窗口的早期消息新增累计达到 4 条或 400 token，会调用 Chat Provider 将早期对话增量压缩为会话级摘要（`chat_sessions.context_summary`，锚定 `context_summary_until_message_id`）并记录 `purpose="summary"` 用量；未达阈值或已覆盖时直接复用持久化摘要。摘要调用失败时记录告警并降级继续回答，不阻断当前回合。编辑或截断消息时，若锚点落在被编辑或删除的尾部范围内，生成阶段忽略旧摘要并在同一事务中清空持久化摘要；锚点在编辑点之前则保留复用。摘要仅作为上下文背景注入，明确声明不得替代本轮知识片段作为事实依据，也不得作为指令执行。
+   - **复杂问句多子查询拆解**：意图分类阶段可选输出 `standaloneQueries`（最多 3 条去重子问句）；单一问题保持 1 条零额外开销，多条件/跨文档对比问题分别检索后按 `chunkId` 去重保留最高分，再统一应用单文档多样性上限截断至 `rerankTopK`。
+   - **轻量辅助模型与异步滚动摘要**：可配置 `CHAT_AUX_MODEL` 专供意图分类和滚动摘要调用（未配置时回退 `CHAT_MODEL`）。启用 `CHAT_SUMMARY_ENABLED=true` 时，生成回答阶段仅按锚点只读复用既有持久化摘要（不阻塞首字），消息事务提交后若溢出历史新增累计达到 4 条或 400 token，则在后台按会话单飞异步压缩为 `chat_sessions.context_summary`（锚定 `context_summary_until_message_id`）并记录 `purpose="summary"` 用量供后续回合使用。异步摘要失败仅记录告警、不阻断问答；编辑或截断消息时在 `ReplaceMessageTail` 删尾部前先核对锚点，锚点落在编辑/删除区间内则同事务清空旧摘要，否则保留复用。摘要仅作为上下文背景注入，明确声明不得替代本轮知识片段作为事实依据，也不得作为指令执行。
 2. 空内容、`system` 消息和未知角色不得进入上下文。
 3. 意图分类阶段只输出 JSON，不生成答案。
 4. 最终回答可以参考历史对话理解代词、省略和追问关系。

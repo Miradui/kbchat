@@ -41,9 +41,10 @@ const (
 	defaultMinIOBucket             = "rag-documents"
 	defaultMinIOUseSSL             = false
 	defaultMaxUploadSizeMB         = 50
-	defaultVectorTopN              = 30
-	defaultRerankTopK              = 5
-	defaultScoreThreshold          = 0.3
+	defaultVectorTopN                   = 30
+	defaultRerankTopK                   = 5
+	defaultRetrievalMaxChunksPerDoc     = 2
+	defaultScoreThreshold               = 0.3
 	defaultRerankEnabled           = true
 	defaultKeywordSearchEnabled    = true
 	defaultChatHistoryLimit             = 10
@@ -94,6 +95,7 @@ type Config struct {
 	ChatBaseURL             string
 	ChatAPIKey              string
 	ChatModel               string
+	ChatAuxModel            string
 	ChatAllowedModels       []string
 	ModelPricing            string
 	EmbeddingBaseURL        string
@@ -123,9 +125,10 @@ type Config struct {
 	// old is not the same as wrong, and silently demoting content the user still
 	// relies on would make answers worse with no way to see why.
 	StaleDocumentAfterDays  int
-	VectorTopN              int
-	RerankTopK              int
-	ScoreThreshold          float64
+	VectorTopN                   int
+	RerankTopK                   int
+	RetrievalMaxChunksPerDoc     int
+	ScoreThreshold               float64
 	ChatHistoryLimit             int
 	ChatHistoryTokenBudget       int
 	ChatIntentHistoryTokenBudget int
@@ -167,6 +170,7 @@ func Load() Config {
 		ChatBaseURL:             normalizedBaseURL(getEnv("CHAT_BASE_URL", getEnv("OPENAI_BASE_URL", defaultChatBaseURL))),
 		ChatAPIKey:              getEnv("CHAT_API_KEY", getEnv("OPENAI_API_KEY", "")),
 		ChatModel:               getEnv("CHAT_MODEL", defaultChatModel),
+		ChatAuxModel:            strings.TrimSpace(getEnv("CHAT_AUX_MODEL", "")),
 		ChatAllowedModels:       splitCommaSeparated(getEnv("CHAT_ALLOWED_MODELS", "")),
 		ModelPricing:            getEnv("MODEL_PRICING", "{}"),
 		EmbeddingBaseURL:        normalizedBaseURL(getEnv("EMBEDDING_BASE_URL", getEnv("OPENAI_BASE_URL", defaultEmbeddingBaseURL))),
@@ -189,9 +193,10 @@ func Load() Config {
 		MinIOUseSSL:             getEnvBool("MINIO_USE_SSL", defaultMinIOUseSSL),
 		MaxUploadSizeMB:         getEnvUploadSizeMB(defaultMaxUploadSizeMB),
 		StaleDocumentAfterDays:  getEnvInt("STALE_DOCUMENT_AFTER_DAYS", defaultStaleDocumentAfterDays),
-		VectorTopN:              getEnvInt("VECTOR_TOP_N", defaultVectorTopN),
-		RerankTopK:              getEnvInt("RERANK_TOP_K", defaultRerankTopK),
-		ScoreThreshold:          getEnvFloat("SCORE_THRESHOLD", defaultScoreThreshold),
+		VectorTopN:                   getEnvInt("VECTOR_TOP_N", defaultVectorTopN),
+		RerankTopK:                   getEnvInt("RERANK_TOP_K", defaultRerankTopK),
+		RetrievalMaxChunksPerDoc:     getEnvInt("RETRIEVAL_MAX_CHUNKS_PER_DOC", defaultRetrievalMaxChunksPerDoc),
+		ScoreThreshold:               getEnvFloat("SCORE_THRESHOLD", defaultScoreThreshold),
 		ChatHistoryLimit:             getEnvInt("CHAT_HISTORY_LIMIT", defaultChatHistoryLimit),
 		ChatHistoryTokenBudget:       getEnvInt("CHAT_HISTORY_TOKEN_BUDGET", defaultChatHistoryTokenBudget),
 		ChatIntentHistoryTokenBudget: getEnvInt("CHAT_INTENT_HISTORY_TOKEN_BUDGET", defaultChatIntentHistoryTokenBudget),

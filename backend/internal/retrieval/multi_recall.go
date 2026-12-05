@@ -11,8 +11,11 @@ import (
 	"kbchat/backend/internal/observability"
 	"kbchat/backend/internal/repository"
 	"sort"
+	"sync"
 	"time"
 )
+
+const maxMultiKBRecallConcurrency = 4
 
 type crossKBKeywordSearcher interface {
 	SearchByKeywordAcrossKBs(ctx context.Context, kbIDs []uuid.UUID, query string, limit int) ([]repository.SearchResult, error)
@@ -102,10 +105,62 @@ func (s *Service) recallBases(ctx context.Context, bases []*model.KnowledgeBase,
 	for _, kb := range bases {
 		kbNames[kb.ID] = kb.Name
 		kbIDs = append(kbIDs, kb.ID)
-		group, err := s.recallOne(ctx, kb.ID, vector, options, req, perBaseKeyword)
-		if err != nil {
+	}
+
+	rawGroups := make([]searchDebugInput, len(bases))
+	if len(bases) <= 1 {
+		for idx, kb := range bases {
+			group, err := s.recallOne(ctx, kb.ID, vector, options, req, perBaseKeyword)
+			if err != nil {
+				return all, err
+			}
+			rawGroups[idx] = group
+		}
+	} else {
+		recallCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		workerCount := min(len(bases), maxMultiKBRecallConcurrency)
+		sem := make(chan struct{}, workerCount)
+		var wg sync.WaitGroup
+		var errMu sync.Mutex
+		var firstErr error
+		for idx, kb := range bases {
+			wg.Add(1)
+			go func(index int, baseID uuid.UUID) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-recallCtx.Done():
+					return
+				}
+				if recallCtx.Err() != nil {
+					return
+				}
+				group, err := s.recallOne(recallCtx, baseID, vector, options, req, perBaseKeyword)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					errMu.Unlock()
+					return
+				}
+				rawGroups[index] = group
+			}(idx, kb.ID)
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return all, firstErr
+		}
+		if err := ctx.Err(); err != nil {
 			return all, err
 		}
+	}
+
+	for idx, kb := range bases {
+		group := rawGroups[idx]
 		for i := range group.vectorCandidates {
 			group.vectorCandidates[i].KnowledgeBaseID = kb.ID
 			group.vectorCandidates[i].KnowledgeBaseName = kb.Name

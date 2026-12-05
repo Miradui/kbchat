@@ -219,7 +219,10 @@ func (s *Service) searchBases(ctx context.Context, ownerID uuid.UUID, kbIDs []uu
 		if err != nil {
 			if s.cfg.RerankFailureMode == rerankFailureModeFallback {
 				candidates = filterSearchResults(rerankInput, options.scoreThreshold, thresholdScore)
-				candidates = fallbackVectorTopK(candidates, options.rerankTopK)
+				candidates = selectDiverseTopK(candidates, options.rerankTopK, s.cfg.RetrievalMaxChunksPerDoc)
+				for i := range candidates {
+					candidates[i].RerankScore = nil
+				}
 				rerankStageStatus = "fallback"
 				rerankFallback = &dto.RerankFallbackResponse{
 					Used:   true,
@@ -232,11 +235,11 @@ func (s *Service) searchBases(ctx context.Context, ownerID uuid.UUID, kbIDs []uu
 		} else {
 			rerankStageStatus = "completed"
 			candidates = filterSearchResults(rerankCandidates, options.scoreThreshold, scoreRerank)
-			candidates = limitSearchResults(candidates, options.rerankTopK)
+			candidates = selectDiverseTopK(candidates, options.rerankTopK, s.cfg.RetrievalMaxChunksPerDoc)
 		}
 	} else {
 		candidates = filterSearchResults(rerankInput, options.scoreThreshold, thresholdScore)
-		candidates = limitSearchResults(candidates, options.rerankTopK)
+		candidates = selectDiverseTopK(candidates, options.rerankTopK, s.cfg.RetrievalMaxChunksPerDoc)
 	}
 
 	items := make([]dto.SearchResultResponse, 0, len(candidates))
@@ -455,6 +458,42 @@ func limitSearchResults(candidates []repository.SearchResult, topK int) []reposi
 		return candidates[:topK]
 	}
 	return candidates
+}
+
+// selectDiverseTopK limits how many slots a single document can claim during
+// the first pass so multi-document answers are not crowded out by one high-
+// scoring document, then backfills any remaining slots up to topK in score
+// order so single-document queries never lose valid evidence.
+func selectDiverseTopK(candidates []repository.SearchResult, topK, maxPerDoc int) []repository.SearchResult {
+	if topK <= 0 || len(candidates) == 0 {
+		return limitSearchResults(candidates, topK)
+	}
+	if maxPerDoc <= 0 || len(candidates) <= topK {
+		return limitSearchResults(candidates, topK)
+	}
+	selected := make([]repository.SearchResult, 0, topK)
+	overflow := make([]repository.SearchResult, 0, len(candidates))
+	docCounts := make(map[uuid.UUID]int, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.DocumentID != uuid.Nil && docCounts[candidate.DocumentID] >= maxPerDoc {
+			overflow = append(overflow, candidate)
+			continue
+		}
+		if candidate.DocumentID != uuid.Nil {
+			docCounts[candidate.DocumentID]++
+		}
+		selected = append(selected, candidate)
+		if len(selected) == topK {
+			return selected
+		}
+	}
+	for _, candidate := range overflow {
+		selected = append(selected, candidate)
+		if len(selected) == topK {
+			break
+		}
+	}
+	return selected
 }
 
 // thresholdScoreKind selects which score scoreThreshold is compared against.

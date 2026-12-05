@@ -31,6 +31,7 @@
 | `CHAT_BASE_URL` | `https://api.openai.com/v1` | Chat OpenAI-compatible 地址 |
 | `CHAT_API_KEY` | 无 | Chat API Key |
 | `CHAT_MODEL` | `gpt-4.1-mini` | 聊天模型 |
+| `CHAT_AUX_MODEL` | 空（回退 `CHAT_MODEL`） | 意图分类、问题改写与异步滚动摘要使用的可选轻量辅助模型 |
 | `CHAT_HISTORY_LIMIT` | `10` | 聊天问答保留的最近原文历史消息条数上限 |
 | `CHAT_HISTORY_TOKEN_BUDGET` | `2400` | 最终回答阶段对话上下文（摘要 + 最近历史）的 Token 预算上限 |
 | `CHAT_INTENT_HISTORY_TOKEN_BUDGET` | `800` | 意图分类与问题改写阶段的对话历史 Token 预算上限 |
@@ -57,6 +58,7 @@
 | `MAX_UPLOAD_SIZE_MB` | `50` | 单文件上传上限（MiB）；必须为正数，请求体另预留 1 MiB multipart 开销 |
 | `VECTOR_TOP_N` | `30` | 向量召回数量 |
 | `RERANK_TOP_K` | `5` | Rerank 后数量 |
+| `RETRIEVAL_MAX_CHUNKS_PER_DOC` | `2` | 精排/截断进入 TopK 时的单文档多样性上限（首轮每篇文档最多占 N 席，不足 TopK 时按分数回填；设 `0` 关闭） |
 | `SCORE_THRESHOLD` | `0.3` | 最低相关分阈值 |
 | `KEYWORD_SEARCH_ENABLED` | `true` | 关键词召回全局开关。`false` 时所有知识库都只用向量召回，知识库 `enableKeyword` 保存但不生效 |
 | `ENABLE_RERANK` | `true` | 旧兼容开关；优先使用 `RERANK_ENABLED` |

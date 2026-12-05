@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -41,8 +42,12 @@ type ChatService struct {
 	chatProvider   chatcore.Provider
 	activities     *ActivityRecorder
 	metrics        *observability.Recorder
-	usage          *repository.ModelUsageRepository
-	users          systemRoleLookup
+	usage           *repository.ModelUsageRepository
+	users           systemRoleLookup
+	summaryMu       sync.Mutex
+	summaryInFlight map[uuid.UUID]bool
+	summaryEpoch    map[uuid.UUID]uint64
+	summaryWG       sync.WaitGroup
 }
 
 // SetActivityRecorder wires the workspace timeline. Optional; see the
@@ -67,12 +72,14 @@ const (
 	maxIntentKnowledgeBaseHints     = 20
 	maxIntentKnowledgeBaseNameRunes = 64
 	maxIntentKnowledgeBaseDescRunes = 160
+	maxIntentSubQueries             = 3
 )
 
 type chatIntentDecision struct {
-	Intent          string `json:"intent"`
-	StandaloneQuery string `json:"standaloneQuery"`
-	Reason          string `json:"reason"`
+	Intent            string   `json:"intent"`
+	StandaloneQuery   string   `json:"standaloneQuery"`
+	StandaloneQueries []string `json:"standaloneQueries"`
+	Reason            string   `json:"reason"`
 }
 
 type intentKnowledgeBaseHint struct {
@@ -1111,7 +1118,7 @@ func (s *ChatService) SendMessage(ctx context.Context, userID, sessionID uuid.UU
 		return nil, chatWriteError(err)
 	}
 	s.attachUsageMessage(ctx, generated.usageRecordIDs, assistantMessage)
-	s.persistPendingSummary(ctx, session, generated.pendingSummary)
+	s.scheduleRollingSummary(userID, session, append(append([]model.ChatMessage(nil), history...), *userMessage, *assistantMessage))
 
 	return &dto.SendChatMessageResponse{
 		ClientRequestID:  clientRequestID.String(),
@@ -1251,7 +1258,7 @@ func (s *ChatService) SendMessageStream(
 		return chatWriteError(err)
 	}
 	s.attachUsageMessage(ctx, generated.usageRecordIDs, assistantMessage)
-	s.persistPendingSummary(ctx, session, generated.pendingSummary)
+	s.scheduleRollingSummary(userID, session, append(append([]model.ChatMessage(nil), history...), *userMessage, *assistantMessage))
 
 	return sink.Done(&dto.SendChatMessageResponse{
 		ClientRequestID:  clientRequestID.String(),
@@ -1440,7 +1447,7 @@ func (s *ChatService) RegenerateMessage(ctx context.Context, userID, sessionID, 
 		return nil, chatWriteError(err)
 	}
 	s.attachUsageMessage(ctx, generated.usageRecordIDs, assistantMessage)
-	s.persistPendingSummary(ctx, session, generated.pendingSummary)
+	s.scheduleRollingSummary(userID, session, append(append([]model.ChatMessage(nil), messages...), *assistantMessage))
 
 	return &dto.RegenerateChatMessageResponse{
 		Message:        toChatMessageResponse(assistantMessage),
@@ -1526,7 +1533,27 @@ func (s *ChatService) EditMessageAndRegenerate(
 		return nil, chatWriteError(err)
 	}
 	s.attachUsageMessage(ctx, generated.usageRecordIDs, assistantMessage)
-	s.persistPendingSummary(ctx, session, generated.pendingSummary)
+	// Bump summary epoch so any in-flight async summary from before this edit
+	// cannot write stale content back, and mirror DB anchor invalidation in memory.
+	s.invalidateInFlightSummary(session.ID)
+	if session.ContextSummaryUntilMessageID != nil {
+		anchor := *session.ContextSummaryUntilMessageID
+		invalidated := anchor == messageID
+		if !invalidated {
+			for _, removedID := range removeIDs {
+				if anchor == removedID {
+					invalidated = true
+					break
+				}
+			}
+		}
+		if invalidated {
+			session.ContextSummary = ""
+			session.ContextSummaryUntilMessageID = nil
+			session.ContextSummaryUpdatedAt = nil
+		}
+	}
+	s.scheduleRollingSummary(userID, session, append(append([]model.ChatMessage(nil), history...), *userMessage, *assistantMessage))
 	return &dto.SendChatMessageResponse{
 		ClientRequestID:  clientRequestID.String(),
 		UserMessage:      toChatMessageResponse(userMessage),
@@ -1565,9 +1592,6 @@ type generatedChatAnswer struct {
 	// answer. They are created before the assistant message exists, so the
 	// persistence sites attach the message id afterwards.
 	usageRecordIDs []uuid.UUID
-	// pendingSummary holds a newly generated rolling summary to persist only
-	// after the message write transaction commits.
-	pendingSummary *pendingContextSummary
 }
 
 // answerHooks lets the streaming path observe generation without forking it.
@@ -1708,8 +1732,7 @@ func (s *ChatService) generateAnswerWithHooks(
 
 	ctxBudget := s.chatContextBudget()
 	var usageRecords []uuid.UUID
-	conversationSummary, pendingSummary, summaryUsageID := s.resolveConversationSummary(ctx, userID, session, history, ctxBudget)
-	usageRecords = appendUsageRecord(usageRecords, summaryUsageID)
+	conversationSummary := s.activeConversationSummary(session, history, ctxBudget)
 
 	// Classification is itself a chat provider call, and it is the first one to
 	// break when the provider is down, so its outcome is recorded too. Without
@@ -1720,7 +1743,7 @@ func (s *ChatService) generateAnswerWithHooks(
 		return generatedChatAnswer{}, err
 	}
 	intentStart := time.Now()
-	intent, intentUsage, err := classifyChatIntentWithContext(ctx, s.chatProvider, question, history, ctxBudget, intentScope, conversationSummary)
+	intent, intentUsage, err := classifyChatIntentWithContext(ctx, s.chatProvider, question, history, ctxBudget, intentScope, conversationSummary, s.auxChatModel())
 	s.metrics.RecordProviderResult(ctx, observability.ProviderChat, err)
 	if err != nil {
 		return generatedChatAnswer{}, apperror.Wrap(500, "CHAT_COMPLETION_FAILED", "回答生成失败，请稍后重试", err)
@@ -1770,7 +1793,6 @@ func (s *ChatService) generateAnswerWithHooks(
 			// No retrievalQuery: these turns never reach retrieval, and an empty
 			// one keeps them out of rewrite clustering entirely.
 			usageRecordIDs: usageRecords,
-			pendingSummary: pendingSummary,
 		}, nil
 	}
 
@@ -1782,18 +1804,30 @@ func (s *ChatService) generateAnswerWithHooks(
 	if retrievalQuery == "" {
 		retrievalQuery = question
 	}
+	retrievalQueries := intent.StandaloneQueries
+	if len(retrievalQueries) == 0 {
+		retrievalQueries = []string{retrievalQuery}
+	}
 
 	// Retrieval records its own metric internally; this measurement exists so the
 	// per-request summary line can attribute the split between retrieval and
 	// generation without reading the aggregate.
 	retrievalStart := time.Now()
 	searchRequest := dto.SearchRequest{Query: retrievalQuery}
-	if override := hooks.retrievalConfig; override != nil {
+	effectiveTopK := s.cfg.RerankTopK
+	if hooks.retrievalConfig != nil {
+		override := hooks.retrievalConfig
 		searchRequest.VectorTopN, searchRequest.RerankTopK = override.VectorTopN, override.RerankTopK
 		searchRequest.EnableRerank, searchRequest.ScoreThreshold = &override.EnableRerank, &override.ScoreThreshold
 		searchRequest.EnableKeyword = &override.EnableKeyword
+		effectiveTopK = override.RerankTopK
+	} else if !session.IsAutomatic() && len(session.KnowledgeBaseLinks) == 0 && len(session.KnowledgeBase.RetrievalConfig) > 0 {
+		var stored dto.RetrievalConfig
+		if json.Unmarshal(session.KnowledgeBase.RetrievalConfig, &stored) == nil && stored.RerankTopK > 0 {
+			effectiveTopK = stored.RerankTopK
+		}
 	}
-	searchRes, err := s.searchSession(ctx, userID, session, searchRequest)
+	searchRes, err := s.searchSessionWithSubQueries(ctx, userID, session, retrievalQueries, searchRequest, effectiveTopK)
 	timing.Retrieval = time.Since(retrievalStart)
 	if err != nil {
 		return generatedChatAnswer{}, err
@@ -1889,7 +1923,6 @@ func (s *ChatService) generateAnswerWithHooks(
 		retrievalQuery: retrievalQuery,
 		answerStatus:   answerStatus,
 		usageRecordIDs: usageRecords,
-		pendingSummary: pendingSummary,
 	}, nil
 }
 
@@ -2059,21 +2092,14 @@ func classifyChatIntentWithScope(ctx context.Context, provider chatcore.Provider
 		HistoryTokenBudget:       defaultChatHistoryTokenBudget,
 		IntentHistoryTokenBudget: defaultChatIntentHistoryTokenBudget,
 		ContextTokenBudget:       defaultChatContextTokenBudget,
-	}, scope, "")
+	}, scope, "", "")
 }
 
-func classifyChatIntentWithContext(ctx context.Context, provider chatcore.Provider, question string, history []model.ChatMessage, budget chatContextBudget, scope intentKnowledgeBaseScope, summary string) (decisionResult chatIntentDecision, spent chatcore.Usage, retErr error) {
+func classifyChatIntentWithContext(ctx context.Context, provider chatcore.Provider, question string, history []model.ChatMessage, budget chatContextBudget, scope intentKnowledgeBaseScope, summary string, auxModel string) (decisionResult chatIntentDecision, spent chatcore.Usage, retErr error) {
 	ctx, span := observability.Start(ctx, "rag.intent")
 	defer func() { observability.Finish(span, retErr) }()
-	var raw string
-	var usage chatcore.Usage
-	var err error
 	messages := buildIntentClassificationMessagesWithContext(question, history, budget, scope, summary)
-	if reporter, ok := provider.(chatcore.UsageProvider); ok {
-		raw, usage, err = reporter.ChatWithUsage(ctx, messages)
-	} else {
-		raw, err = provider.Chat(ctx, messages)
-	}
+	raw, usage, err := callChatWithOptionalModel(ctx, provider, messages, auxModel)
 	if err != nil {
 		return chatIntentDecision{}, usage, err
 	}
@@ -2180,7 +2206,11 @@ func (s *ChatService) recordUsage(ctx context.Context, userID uuid.UUID, session
 	if record.Model == "" {
 		// A provider that omits the model name still spent tokens; record the
 		// configured model rather than dropping the row.
-		record.Model = s.cfg.ChatModel
+		if (purpose == "intent" || purpose == "summary") && s.auxChatModel() != "" {
+			record.Model = s.auxChatModel()
+		} else {
+			record.Model = s.cfg.ChatModel
+		}
 	}
 	if session.ID != uuid.Nil {
 		sessionID := session.ID
@@ -2355,12 +2385,12 @@ func buildIntentClassificationMessagesWithContext(question string, history []mod
 	systemLines := []string{
 		"你是企业知识库问答系统的意图分类器和检索问题改写器。",
 		"你必须只输出 JSON，不要输出 Markdown，不要输出解释。",
-		"JSON 格式：{\"intent\":\"conversation|general|knowledge_base\",\"standaloneQuery\":\"...\",\"reason\":\"...\"}",
+		"JSON 格式：{\"intent\":\"conversation|general|knowledge_base\",\"standaloneQuery\":\"...\",\"standaloneQueries\":[\"...\"],\"reason\":\"...\"}",
 		"intent=conversation：用户只是在问候、询问对话历史、询问上一句话、要求回顾聊天进度，且不需要任何外部事实。",
 		"intent=general：用户询问通用概念、原理、行业惯例或公开知识，回答不需要本组织自己的资料、制度、配置、数值或承诺。",
 		"intent=knowledge_base：用户询问企业知识库内容、要求基于资料回答，或问题涉及本组织自己的资料、制度、配置、数值、承诺，需要检索文档才能可靠回答。",
-		"knowledge_base 时 standaloneQuery 必须是结合历史对话改写后的独立检索问题。",
-		"conversation 和 general 时 standaloneQuery 必须为空字符串。",
+		"knowledge_base 时 standaloneQuery 必须是结合历史对话改写后的独立检索问题；如果问题包含多个独立条件、多实体对比或跨文档子问题，可在 standaloneQueries 中拆分为 2 到 3 条精炼子检索问句，单一问题可省略 standaloneQueries 或只保留 1 条。",
+		"conversation 和 general 时 standaloneQuery 必须为空字符串，standaloneQueries 必须为空数组。",
 		"不确定时选择 knowledge_base。",
 	}
 	if len(cleanedHints) > 0 {
@@ -2462,15 +2492,41 @@ func parseChatIntentOutput(raw string, question string) chatIntentDecision {
 	case chatIntentConversation, chatIntentGeneral:
 		// Neither turn retrieves, so a rewritten query would only be dead weight.
 		decision.StandaloneQuery = ""
+		decision.StandaloneQueries = nil
 	case chatIntentKnowledgeBase:
 		decision.StandaloneQuery = strings.TrimSpace(decision.StandaloneQuery)
 	default:
 		decision.Intent = chatIntentKnowledgeBase
 		decision.StandaloneQuery = ""
+		decision.StandaloneQueries = nil
 	}
 
-	if decision.Intent == chatIntentKnowledgeBase && decision.StandaloneQuery == "" {
-		decision.StandaloneQuery = strings.TrimSpace(question)
+	if decision.Intent == chatIntentKnowledgeBase {
+		dedup := make([]string, 0, maxIntentSubQueries)
+		seen := make(map[string]bool, maxIntentSubQueries)
+		addQuery := func(q string) {
+			q = strings.TrimSpace(q)
+			if q == "" || seen[q] || len(dedup) >= maxIntentSubQueries {
+				return
+			}
+			seen[q] = true
+			dedup = append(dedup, q)
+		}
+		for _, sub := range decision.StandaloneQueries {
+			addQuery(sub)
+		}
+		if len(dedup) == 0 {
+			addQuery(decision.StandaloneQuery)
+		} else if decision.StandaloneQuery == "" {
+			decision.StandaloneQuery = dedup[0]
+		}
+		if decision.StandaloneQuery == "" {
+			decision.StandaloneQuery = strings.TrimSpace(question)
+		}
+		if len(dedup) == 0 && decision.StandaloneQuery != "" {
+			dedup = []string{decision.StandaloneQuery}
+		}
+		decision.StandaloneQueries = dedup
 	}
 	decision.Reason = strings.TrimSpace(decision.Reason)
 	return decision

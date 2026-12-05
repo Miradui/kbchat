@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,14 +20,30 @@ import (
 )
 
 type scriptedChatProvider struct {
+	mu        sync.Mutex
 	calls     [][]chatcore.Message
+	models    []string
 	responder func(callIndex int, messages []chatcore.Message) (string, error)
 }
 
 func (p *scriptedChatProvider) Chat(_ context.Context, messages []chatcore.Message) (string, error) {
+	out, _, err := p.ChatWithOptions(context.Background(), messages, chatcore.Options{})
+	return out, err
+}
+
+func (p *scriptedChatProvider) ChatWithUsage(ctx context.Context, messages []chatcore.Message) (string, chatcore.Usage, error) {
+	return p.ChatWithOptions(ctx, messages, chatcore.Options{})
+}
+
+func (p *scriptedChatProvider) ChatWithOptions(_ context.Context, messages []chatcore.Message, options chatcore.Options) (string, chatcore.Usage, error) {
 	copied := append([]chatcore.Message(nil), messages...)
+	p.mu.Lock()
+	idx := len(p.calls)
 	p.calls = append(p.calls, copied)
-	return p.responder(len(p.calls)-1, copied)
+	p.models = append(p.models, options.Model)
+	p.mu.Unlock()
+	out, err := p.responder(idx, copied)
+	return out, chatcore.Usage{Model: options.Model, PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, Reported: true}, err
 }
 
 func TestTrimContentToTokenBudgetPreservesHeadAndTail(t *testing.T) {
@@ -154,6 +172,10 @@ func TestRollingSummaryTriggersPersistsReusesAndDegradesOnFailure(t *testing.T) 
 	db := newChatServiceTestDB(t)
 	user := createChatServiceUser(t, db)
 	kb := createChatServiceKnowledgeBase(t, db, user.ID)
+	if err := db.Model(&model.KnowledgeBase{}).Where("id = ?", kb.ID).
+		Update("retrieval_config", `{"vectorTopN":30,"rerankTopK":3,"scoreThreshold":0.3,"enableRerank":true,"enableKeyword":true}`).Error; err != nil {
+		t.Fatal(err)
+	}
 	session := createChatServiceSession(t, db, user.ID, kb.ID)
 
 	// Seed 6 older messages (3 turns) so with HistoryLimit=2, 4 messages overflow
@@ -178,18 +200,18 @@ func TestRollingSummaryTriggersPersistsReusesAndDegradesOnFailure(t *testing.T) 
 		seeded = append(seeded, msg)
 	}
 
-	summaryCalls := 0
-	failSummary := false
+	var summaryCalls atomic.Int32
+	var failSummary atomic.Bool
 	provider := &scriptedChatProvider{
 		responder: func(_ int, messages []chatcore.Message) (string, error) {
 			sys := messages[0].Content
 			switch {
 			case strings.Contains(sys, "对话上下文压缩器"):
-				summaryCalls++
-				if failSummary {
+				n := summaryCalls.Add(1)
+				if failSummary.Load() {
 					return "", errors.New("summary provider unavailable")
 				}
-				return fmt.Sprintf("- 压缩摘要第%d版：用户关注生产集群部署约束。", summaryCalls), nil
+				return fmt.Sprintf("- 压缩摘要第%d版：用户关注生产集群部署约束。", n), nil
 			case strings.Contains(sys, "意图分类器"):
 				return `{"intent":"knowledge_base","standaloneQuery":"生产集群部署规范","reason":"查询资料"}`, nil
 			default:
@@ -214,15 +236,17 @@ func TestRollingSummaryTriggersPersistsReusesAndDegradesOnFailure(t *testing.T) 
 		provider,
 	)
 
-	// Turn 1: 4 overflow messages trigger 1 summary call + 1 intent + 1 answer.
+	// Turn 1: answer completes without blocking on summary; async summary runs
+	// after commit and anchors at seeded[5] (6 overflow messages out of 8 total).
 	if _, err := svc.SendMessage(ctx, user.ID, session.ID, dto.SendChatMessageRequest{
 		Content:         "那具体规范是什么？",
 		ClientRequestID: uuid.NewString(),
 	}); err != nil {
 		t.Fatalf("first send failed: %v", err)
 	}
-	if summaryCalls != 1 {
-		t.Fatalf("expected 1 summary call on overflow, got %d", summaryCalls)
+	svc.WaitBackgroundSummaries()
+	if got := summaryCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 async summary call after turn 1, got %d", got)
 	}
 	var reloaded model.ChatSession
 	if err := db.First(&reloaded, "id = ?", session.ID).Error; err != nil {
@@ -231,42 +255,46 @@ func TestRollingSummaryTriggersPersistsReusesAndDegradesOnFailure(t *testing.T) 
 	if !strings.Contains(reloaded.ContextSummary, "压缩摘要第1版") {
 		t.Fatalf("expected persisted summary, got %q", reloaded.ContextSummary)
 	}
-	if reloaded.ContextSummaryUntilMessageID == nil || *reloaded.ContextSummaryUntilMessageID != seeded[3].ID {
-		t.Fatalf("expected summary anchor %s, got %#v", seeded[3].ID, reloaded.ContextSummaryUntilMessageID)
-	}
-	// Verify both intent (call 1) and answer (call 2) received the fresh summary.
-	if !strings.Contains(provider.calls[1][0].Content, "压缩摘要第1版") || !strings.Contains(provider.calls[2][0].Content, "压缩摘要第1版") {
-		t.Fatalf("expected fresh summary injected into intent and answer prompts")
+	if reloaded.ContextSummaryUntilMessageID == nil || *reloaded.ContextSummaryUntilMessageID != seeded[5].ID {
+		t.Fatalf("expected summary anchor %s, got %#v", seeded[5].ID, reloaded.ContextSummaryUntilMessageID)
 	}
 
-	// Turn 2: only 2 new overflow messages (< minSummaryDeltaMessages and < minSummaryDeltaTokens),
-	// so persisted summary is reused with zero new summary calls.
+	// Turn 2: immediately uses the persisted summary in both intent & answer,
+	// and only 2 new overflow messages (< 4) accumulate after commit -> no new summary call.
+	callsBeforeTurn2 := len(provider.calls)
 	if _, err := svc.SendMessage(ctx, user.ID, session.ID, dto.SendChatMessageRequest{
 		Content:         "还有其他要求吗？",
 		ClientRequestID: uuid.NewString(),
 	}); err != nil {
 		t.Fatalf("second send failed: %v", err)
 	}
-	if summaryCalls != 1 {
-		t.Fatalf("expected persisted summary reused without extra call, got %d summary calls", summaryCalls)
+	svc.WaitBackgroundSummaries()
+	if got := summaryCalls.Load(); got != 1 {
+		t.Fatalf("expected persisted summary reused without extra call, got %d summary calls", got)
+	}
+	if !strings.Contains(provider.calls[callsBeforeTurn2][0].Content, "压缩摘要第1版") ||
+		!strings.Contains(provider.calls[callsBeforeTurn2+1][0].Content, "压缩摘要第1版") {
+		t.Fatalf("expected persisted summary injected into turn 2 intent and answer prompts")
 	}
 
-	// Turn 3: now 4 uncovered overflow messages exist; simulate summary provider failure
-	// and verify the turn still completes gracefully using the previous summary.
-	failSummary = true
+	// Turn 3: after commit, 4 uncovered overflow messages exist; simulate summary
+	// failure and verify turn 3 succeeds and keeps the previous valid summary.
+	failSummary.Store(true)
 	if _, err := svc.SendMessage(ctx, user.ID, session.ID, dto.SendChatMessageRequest{
 		Content:         "最后确认一下回滚方案？",
 		ClientRequestID: uuid.NewString(),
 	}); err != nil {
-		t.Fatalf("third send should degrade gracefully when summary fails, got: %v", err)
+		t.Fatalf("third send should degrade gracefully when async summary fails, got: %v", err)
 	}
-	if summaryCalls != 2 {
-		t.Fatalf("expected summary attempt on 4-message delta, got %d", summaryCalls)
+	svc.WaitBackgroundSummaries()
+	if got := summaryCalls.Load(); got != 2 {
+		t.Fatalf("expected async summary attempt on 4-message delta, got %d", got)
 	}
-	// Latest answer call should still carry the previous valid summary.
-	latestAnswerSys := provider.calls[len(provider.calls)-1][0].Content
-	if !strings.Contains(latestAnswerSys, "压缩摘要第1版") {
-		t.Fatalf("expected previous summary preserved on summary failure, got: %s", latestAnswerSys)
+	if err := db.First(&reloaded, "id = ?", session.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(reloaded.ContextSummary, "压缩摘要第1版") {
+		t.Fatalf("expected previous summary preserved on async summary failure, got: %q", reloaded.ContextSummary)
 	}
 }
 
@@ -275,6 +303,10 @@ func TestEditMessageInvalidatesOrPreservesRollingSummaryByAnchor(t *testing.T) {
 	db := newChatServiceTestDB(t)
 	user := createChatServiceUser(t, db)
 	kb := createChatServiceKnowledgeBase(t, db, user.ID)
+	if err := db.Model(&model.KnowledgeBase{}).Where("id = ?", kb.ID).
+		Update("retrieval_config", `{"vectorTopN":30,"rerankTopK":3,"scoreThreshold":0.3,"enableRerank":true,"enableKeyword":true}`).Error; err != nil {
+		t.Fatal(err)
+	}
 	session := createChatServiceSession(t, db, user.ID, kb.ID)
 
 	base := time.Now().UTC().Add(-10 * time.Minute)
@@ -367,6 +399,10 @@ func TestFailedEditDoesNotOverwritePersistedSummary(t *testing.T) {
 	db := newChatServiceTestDB(t)
 	user := createChatServiceUser(t, db)
 	kb := createChatServiceKnowledgeBase(t, db, user.ID)
+	if err := db.Model(&model.KnowledgeBase{}).Where("id = ?", kb.ID).
+		Update("retrieval_config", `{"vectorTopN":30,"rerankTopK":3,"scoreThreshold":0.3,"enableRerank":true,"enableKeyword":true}`).Error; err != nil {
+		t.Fatal(err)
+	}
 	session := createChatServiceSession(t, db, user.ID, kb.ID)
 
 	base := time.Now().UTC().Add(-20 * time.Minute)
@@ -431,5 +467,172 @@ func TestFailedEditDoesNotOverwritePersistedSummary(t *testing.T) {
 	}
 	if reloaded.ContextSummary != "原会话已提交摘要" || reloaded.ContextSummaryUntilMessageID == nil || *reloaded.ContextSummaryUntilMessageID != msgs[7].ID {
 		t.Fatalf("failed edit must not overwrite persisted summary, got %q / %#v", reloaded.ContextSummary, reloaded.ContextSummaryUntilMessageID)
+	}
+}
+
+type queryMappedRetrieval struct {
+	queries []string
+	byQuery map[string][]dto.SearchResultResponse
+}
+
+func (r *queryMappedRetrieval) Search(_ context.Context, _ uuid.UUID, _ uuid.UUID, req dto.SearchRequest) (*dto.SearchResponse, error) {
+	r.queries = append(r.queries, req.Query)
+	return &dto.SearchResponse{Items: r.byQuery[req.Query]}, nil
+}
+
+func TestSubQueryDecompositionMergesDeduplicatesAndRespectsDiversityCap(t *testing.T) {
+	ctx := context.Background()
+	db := newChatServiceTestDB(t)
+	user := createChatServiceUser(t, db)
+	kb := createChatServiceKnowledgeBase(t, db, user.ID)
+	if err := db.Model(&model.KnowledgeBase{}).Where("id = ?", kb.ID).
+		Update("retrieval_config", `{"vectorTopN":30,"rerankTopK":3,"scoreThreshold":0.3,"enableRerank":true,"enableKeyword":true}`).Error; err != nil {
+		t.Fatal(err)
+	}
+	session := createChatServiceSession(t, db, user.ID, kb.ID)
+
+	docA := uuid.NewString()
+	docB := uuid.NewString()
+	sharedChunk := uuid.NewString()
+	score := func(v float64) *float64 { return &v }
+
+	retrieval := &queryMappedRetrieval{
+		byQuery: map[string][]dto.SearchResultResponse{
+			"Pod 驱逐策略": {
+				{ChunkID: sharedChunk, DocumentID: docA, Filename: "eviction.md", Content: "驱逐条件1", RerankScore: score(0.95)},
+				{ChunkID: uuid.NewString(), DocumentID: docA, Filename: "eviction.md", Content: "驱逐条件2", RerankScore: score(0.90)},
+				{ChunkID: uuid.NewString(), DocumentID: docA, Filename: "eviction.md", Content: "驱逐条件3", RerankScore: score(0.88)},
+			},
+			"PriorityClass 抢占规则": {
+				{ChunkID: sharedChunk, DocumentID: docA, Filename: "eviction.md", Content: "驱逐条件1", RerankScore: score(0.70)},
+				{ChunkID: uuid.NewString(), DocumentID: docB, Filename: "priority.md", Content: "抢占规则", RerankScore: score(0.85)},
+			},
+		},
+	}
+
+	provider := &scriptedChatProvider{
+		responder: func(_ int, messages []chatcore.Message) (string, error) {
+			if strings.Contains(messages[0].Content, "意图分类器") {
+				return `{"intent":"knowledge_base","standaloneQuery":"Pod 驱逐与抢占规则","standaloneQueries":["Pod 驱逐策略","PriorityClass 抢占规则","Pod 驱逐策略"],"reason":"跨文档多条件问题"}`, nil
+			}
+			return "综合驱逐与抢占规则 [source: 1][source: 2]。", nil
+		},
+	}
+
+	svc := NewChatService(
+		config.Config{
+			VectorTopN:               30,
+			RerankTopK:               3,
+			RetrievalMaxChunksPerDoc: 2,
+			ChatHistoryLimit:         10,
+		},
+		repository.NewChatRepository(db),
+		repository.NewKnowledgeBaseRepository(db),
+		retrieval,
+		provider,
+	)
+
+	res, err := svc.SendMessage(ctx, user.ID, session.ID, dto.SendChatMessageRequest{
+		Content:         "Pod 驱逐和 PriorityClass 抢占怎么配合？",
+		ClientRequestID: uuid.NewString(),
+	})
+	if err != nil {
+		t.Fatalf("send failed: %v", err)
+	}
+	if len(retrieval.queries) != 2 {
+		t.Fatalf("expected 2 deduplicated sub-queries, got %#v", retrieval.queries)
+	}
+	if len(res.Citations) != 3 {
+		t.Fatalf("expected 3 merged citations, got %d", len(res.Citations))
+	}
+	docCounts := map[string]int{}
+	for _, c := range res.Citations {
+		docCounts[c.DocumentID]++
+	}
+	if docCounts[docA] != 2 || docCounts[docB] != 1 {
+		t.Fatalf("expected per-doc diversity cap across sub-queries (docA=2, docB=1), got %#v", docCounts)
+	}
+}
+
+func TestChatAuxModelUsedForIntentAndAsyncSummaryOnly(t *testing.T) {
+	ctx := context.Background()
+	db := newChatServiceTestDB(t)
+	user := createChatServiceUser(t, db)
+	kb := createChatServiceKnowledgeBase(t, db, user.ID)
+	if err := db.Model(&model.KnowledgeBase{}).Where("id = ?", kb.ID).
+		Update("retrieval_config", `{"vectorTopN":30,"rerankTopK":3,"scoreThreshold":0.3,"enableRerank":true,"enableKeyword":true}`).Error; err != nil {
+		t.Fatal(err)
+	}
+	session := createChatServiceSession(t, db, user.ID, kb.ID)
+
+	base := time.Now().UTC().Add(-10 * time.Minute)
+	for i := 0; i < 6; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		if err := db.Create(&model.ChatMessage{
+			ID:        uuid.New(),
+			SessionID: session.ID,
+			Role:      role,
+			Content:   fmt.Sprintf("历史-%d", i),
+			CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	provider := &scriptedChatProvider{
+		responder: func(_ int, messages []chatcore.Message) (string, error) {
+			sys := messages[0].Content
+			switch {
+			case strings.Contains(sys, "对话上下文压缩器"):
+				return "摘要要点", nil
+			case strings.Contains(sys, "意图分类器"):
+				return `{"intent":"knowledge_base","standaloneQuery":"部署规范","reason":"查询"}`, nil
+			default:
+				return "主模型回答 [source: 1]。", nil
+			}
+		},
+	}
+
+	svc := NewChatService(
+		config.Config{
+			ChatModel:          "main-model",
+			ChatAuxModel:       "fast-aux-model",
+			VectorTopN:         30,
+			RerankTopK:         5,
+			ChatHistoryLimit:   2,
+			ChatSummaryEnabled: true,
+		},
+		repository.NewChatRepository(db),
+		repository.NewKnowledgeBaseRepository(db),
+		&fakeChatRetrieval{response: oneKnowledgeChunk()},
+		provider,
+	)
+
+	if _, err := svc.SendMessage(ctx, user.ID, session.ID, dto.SendChatMessageRequest{
+		Content:         "部署规范是什么？",
+		ClientRequestID: uuid.NewString(),
+	}); err != nil {
+		t.Fatalf("send failed: %v", err)
+	}
+	svc.WaitBackgroundSummaries()
+
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	if len(provider.calls) != 3 {
+		t.Fatalf("expected 3 calls (intent, answer, async summary), got %d", len(provider.calls))
+	}
+	for i, call := range provider.calls {
+		sys := call[0].Content
+		gotModel := provider.models[i]
+		if strings.Contains(sys, "意图分类器") || strings.Contains(sys, "对话上下文压缩器") {
+			if gotModel != "fast-aux-model" {
+				t.Fatalf("expected aux model for call %d, got %q", i, gotModel)
+			}
+		} else if gotModel != "" {
+			t.Fatalf("expected main answer call %d to use default chat model (empty override), got %q", i, gotModel)
+		}
 	}
 }
