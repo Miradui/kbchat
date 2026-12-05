@@ -317,6 +317,9 @@ CREATE TABLE chat_sessions (
     knowledge_base_id UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
     scope_mode VARCHAR(16) NOT NULL DEFAULT 'manual' CHECK (scope_mode IN ('auto', 'manual')),
     title VARCHAR(255),
+    context_summary TEXT NOT NULL DEFAULT '',
+    context_summary_until_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
+    context_summary_updated_at TIMESTAMPTZ NULL,
     branch_from_session_id UUID REFERENCES chat_sessions(id) ON DELETE SET NULL,
     branch_from_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ DEFAULT now(),
@@ -592,3 +595,7 @@ USING paradedb (
 ## 文档资源预算错误（051）
 
 `051_document_resource_limits.sql` 仅扩展 `documents_error_code_check`，在完整保留既有错误码与NULL的基础上允许 `document_limit_exceeded`；不改字段、索引或历史行，不重处理文档，可重复执行。新代码启动只读校验要求该值存在，已有库须在停写备份后显式执行缺失的051再启动。处理预算与旧索引保留合同见 [RAG规范](05-rag-pipeline.md#文档处理总预算)。
+
+## 会话滚动摘要（052）
+
+`052_chat_session_context_summary.sql` 为 `chat_sessions` 新增 `context_summary TEXT NOT NULL DEFAULT ''`、`context_summary_until_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL` 与 `context_summary_updated_at TIMESTAMPTZ`，可重复执行，旧会话默认为空摘要无需回填。新代码启动只读校验会检查这三个字段存在，已有库须在升级启动前显式执行迁移 052。

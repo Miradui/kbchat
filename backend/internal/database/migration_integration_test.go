@@ -67,6 +67,17 @@ func TestPostgresMigrationsSatisfyStartupSchema(t *testing.T) {
 	if err := EnsureSchema(ctx, db); err != nil {
 		t.Fatalf("repeated BM25 migration rejected: %v", err)
 	}
+	if err := db.Exec("ALTER TABLE chat_sessions DROP COLUMN context_summary").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureSchema(ctx, db); err == nil || !strings.Contains(err.Error(), "052_chat_session_context_summary.sql") {
+		t.Fatalf("expected missing context summary column to reject startup, got %v", err)
+	}
+	executeTestMigration(t, db, "052_chat_session_context_summary.sql")
+	executeTestMigration(t, db, "052_chat_session_context_summary.sql")
+	if err := EnsureSchema(ctx, db); err != nil {
+		t.Fatalf("repeated context summary migration rejected: %v", err)
+	}
 	if err := db.Exec("ALTER TABLE documents DROP CONSTRAINT documents_status_check").Error; err != nil {
 		t.Fatal(err)
 	}

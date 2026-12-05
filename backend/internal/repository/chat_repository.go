@@ -154,6 +154,28 @@ func (r *ChatRepository) UpdateSessionTitle(ctx context.Context, sessionID uuid.
 		}).Error
 }
 
+func (r *ChatRepository) UpdateSessionContextSummary(
+	ctx context.Context,
+	sessionID uuid.UUID,
+	summary string,
+	untilMessageID *uuid.UUID,
+	updatedAt time.Time,
+) error {
+	var ts *time.Time
+	if untilMessageID != nil && strings.TrimSpace(summary) != "" {
+		t := updatedAt
+		ts = &t
+	}
+	return r.db.WithContext(ctx).
+		Model(&model.ChatSession{}).
+		Where("id = ?", sessionID).
+		Updates(map[string]any{
+			"context_summary":                  summary,
+			"context_summary_until_message_id": untilMessageID,
+			"context_summary_updated_at":       ts,
+		}).Error
+}
+
 func (r *ChatRepository) ArchiveSession(ctx context.Context, sessionID uuid.UUID, archivedAt time.Time) error {
 	return r.db.WithContext(ctx).
 		Model(&model.ChatSession{}).
@@ -1082,6 +1104,26 @@ func (r *ChatRepository) ReplaceMessageTail(
 		}
 		target := current[targetIndex]
 
+		// Read the existing summary anchor BEFORE deleting expectedTailIDs: in
+		// PostgreSQL the ON DELETE SET NULL foreign key clears
+		// context_summary_until_message_id as soon as the referenced message is
+		// deleted, which would otherwise hide the invalidation check below.
+		var sessionRow model.ChatSession
+		summaryInvalidated := false
+		if err := tx.Select("context_summary_until_message_id").
+			Where("id = ?", sessionID).
+			First(&sessionRow).Error; err == nil && sessionRow.ContextSummaryUntilMessageID != nil {
+			summaryInvalidated = *sessionRow.ContextSummaryUntilMessageID == targetMessageID
+			if !summaryInvalidated {
+				for _, removedID := range expectedTailIDs {
+					if *sessionRow.ContextSummaryUntilMessageID == removedID {
+						summaryInvalidated = true
+						break
+					}
+				}
+			}
+		}
+
 		if len(expectedTailIDs) > 0 {
 			if err := tx.Where("session_id = ? AND id IN ?", sessionID, expectedTailIDs).
 				Delete(&model.ChatMessage{}).Error; err != nil {
@@ -1103,9 +1145,17 @@ func (r *ChatRepository) ReplaceMessageTail(
 		if err := tx.Create(assistantMessage).Error; err != nil {
 			return err
 		}
+		sessionUpdates := map[string]any{
+			"updated_at": time.Now(),
+		}
+		if summaryInvalidated {
+			sessionUpdates["context_summary"] = ""
+			sessionUpdates["context_summary_until_message_id"] = nil
+			sessionUpdates["context_summary_updated_at"] = nil
+		}
 		return tx.Model(&model.ChatSession{}).
 			Where("id = ?", sessionID).
-			Update("updated_at", time.Now()).Error
+			Updates(sessionUpdates).Error
 	})
 }
 

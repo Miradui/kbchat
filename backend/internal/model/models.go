@@ -243,8 +243,11 @@ type ChatSession struct {
 	User                User                       `gorm:"foreignKey:UserID" json:"-"`
 	KnowledgeBaseID     uuid.UUID                  `gorm:"type:uuid;not null;index" json:"knowledgeBaseId"`
 	KnowledgeBase       KnowledgeBase              `gorm:"foreignKey:KnowledgeBaseID" json:"-"`
-	Title               string                     `gorm:"size:255" json:"title"`
-	CreatedAt           time.Time                  `json:"createdAt"`
+	Title                        string                     `gorm:"size:255" json:"title"`
+	ContextSummary               string                     `gorm:"type:text;not null;default:''" json:"-"`
+	ContextSummaryUntilMessageID *uuid.UUID                 `gorm:"type:uuid" json:"-"`
+	ContextSummaryUpdatedAt      *time.Time                 `json:"-"`
+	CreatedAt                    time.Time                  `json:"createdAt"`
 	UpdatedAt           time.Time                  `json:"updatedAt"`
 	ArchivedAt          *time.Time                 `gorm:"index" json:"archivedAt"`
 	DeletedAt           gorm.DeletedAt             `gorm:"index" json:"-"`

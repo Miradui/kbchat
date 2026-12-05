@@ -46,7 +46,11 @@ const (
 	defaultScoreThreshold          = 0.3
 	defaultRerankEnabled           = true
 	defaultKeywordSearchEnabled    = true
-	defaultChatHistoryLimit        = 10
+	defaultChatHistoryLimit             = 10
+	defaultChatHistoryTokenBudget       = 2400
+	defaultChatIntentHistoryTokenBudget = 800
+	defaultChatContextTokenBudget       = 6000
+	defaultChatSummaryEnabled           = true
 	defaultWorkerConcurrency       = 2
 	defaultWorkerMaxRetries        = 3
 	defaultWorkerRetryDelay        = 10 * time.Second
@@ -122,7 +126,11 @@ type Config struct {
 	VectorTopN              int
 	RerankTopK              int
 	ScoreThreshold          float64
-	ChatHistoryLimit        int
+	ChatHistoryLimit             int
+	ChatHistoryTokenBudget       int
+	ChatIntentHistoryTokenBudget int
+	ChatContextTokenBudget       int
+	ChatSummaryEnabled           bool
 	WorkerConcurrency       int
 	WorkerMaxRetries        int
 	WorkerRetryDelay        time.Duration
@@ -184,7 +192,11 @@ func Load() Config {
 		VectorTopN:              getEnvInt("VECTOR_TOP_N", defaultVectorTopN),
 		RerankTopK:              getEnvInt("RERANK_TOP_K", defaultRerankTopK),
 		ScoreThreshold:          getEnvFloat("SCORE_THRESHOLD", defaultScoreThreshold),
-		ChatHistoryLimit:        getEnvInt("CHAT_HISTORY_LIMIT", defaultChatHistoryLimit),
+		ChatHistoryLimit:             getEnvInt("CHAT_HISTORY_LIMIT", defaultChatHistoryLimit),
+		ChatHistoryTokenBudget:       getEnvInt("CHAT_HISTORY_TOKEN_BUDGET", defaultChatHistoryTokenBudget),
+		ChatIntentHistoryTokenBudget: getEnvInt("CHAT_INTENT_HISTORY_TOKEN_BUDGET", defaultChatIntentHistoryTokenBudget),
+		ChatContextTokenBudget:       getEnvInt("CHAT_CONTEXT_TOKEN_BUDGET", defaultChatContextTokenBudget),
+		ChatSummaryEnabled:           getEnvBool("CHAT_SUMMARY_ENABLED", defaultChatSummaryEnabled),
 		WorkerConcurrency:       getEnvInt("WORKER_CONCURRENCY", defaultWorkerConcurrency),
 		WorkerMaxRetries:        getEnvInt("WORKER_MAX_RETRIES", defaultWorkerMaxRetries),
 		WorkerRetryDelay:        getEnvDuration("WORKER_RETRY_DELAY", defaultWorkerRetryDelay),

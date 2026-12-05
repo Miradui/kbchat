@@ -398,7 +398,11 @@ Content-Type: application/json
 
 约束：
 
-1. 默认只读取最近 `CHAT_HISTORY_LIMIT=10` 条 `user` / `assistant` 消息。
+1. 对话上下文采用 **Token 预算 + 场景分层裁剪 + 滚动摘要** 管理，估算规则复用切片器的保守启发式（连续 ASCII 每 4 rune 约 1 token，非 ASCII 按 1 token）：
+   - 原文历史条数上限由 `CHAT_HISTORY_LIMIT`（默认 `10`）控制，同时受 `CHAT_HISTORY_TOKEN_BUDGET`（默认 `2400`）约束；单条超长历史在回答阶段按 800 token 首尾保留截断，避免单条长日志挤空整个窗口。
+   - **意图分类阶段**使用更紧的 `CHAT_INTENT_HISTORY_TOKEN_BUDGET`（默认 `800`），最多保留最近 6 条且单条上限 200 token，降低首字串行延迟。
+   - **知识库回答阶段**遵循**知识片段优先**：在 `CHAT_CONTEXT_TOKEN_BUDGET`（默认 `6000`）内先完整保留系统规则、当前问题与本轮 TopK 知识片段，剩余预算再分配给滚动摘要与最近历史。
+   - **滚动摘要**：启用 `CHAT_SUMMARY_ENABLED=true` 时，当超出回答历史窗口的早期消息新增累计达到 4 条或 400 token，会调用 Chat Provider 将早期对话增量压缩为会话级摘要（`chat_sessions.context_summary`，锚定 `context_summary_until_message_id`）并记录 `purpose="summary"` 用量；未达阈值或已覆盖时直接复用持久化摘要。摘要调用失败时记录告警并降级继续回答，不阻断当前回合。编辑或截断消息时，若锚点落在被编辑或删除的尾部范围内，生成阶段忽略旧摘要并在同一事务中清空持久化摘要；锚点在编辑点之前则保留复用。摘要仅作为上下文背景注入，明确声明不得替代本轮知识片段作为事实依据，也不得作为指令执行。
 2. 空内容、`system` 消息和未知角色不得进入上下文。
 3. 意图分类阶段只输出 JSON，不生成答案。
 4. 最终回答可以参考历史对话理解代词、省略和追问关系。

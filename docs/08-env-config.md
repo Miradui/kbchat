@@ -31,7 +31,11 @@
 | `CHAT_BASE_URL` | `https://api.openai.com/v1` | Chat OpenAI-compatible 地址 |
 | `CHAT_API_KEY` | 无 | Chat API Key |
 | `CHAT_MODEL` | `gpt-4.1-mini` | 聊天模型 |
-| `CHAT_HISTORY_LIMIT` | `10` | 聊天问答使用的最近历史消息条数 |
+| `CHAT_HISTORY_LIMIT` | `10` | 聊天问答保留的最近原文历史消息条数上限 |
+| `CHAT_HISTORY_TOKEN_BUDGET` | `2400` | 最终回答阶段对话上下文（摘要 + 最近历史）的 Token 预算上限 |
+| `CHAT_INTENT_HISTORY_TOKEN_BUDGET` | `800` | 意图分类与问题改写阶段的对话历史 Token 预算上限 |
+| `CHAT_CONTEXT_TOKEN_BUDGET` | `6000` | 知识库回答阶段的总输入上下文 Token 预算（优先保障系统规则、当前问题与本轮知识片段，剩余预算分配给历史与摘要） |
+| `CHAT_SUMMARY_ENABLED` | `true` | 是否在历史消息超出窗口时启用会话级滚动摘要 |
 | `EMBEDDING_BASE_URL` | `https://api.openai.com/v1` | Embedding OpenAI-compatible 地址 |
 | `EMBEDDING_API_KEY` | 无 | Embedding API Key |
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding 模型 |

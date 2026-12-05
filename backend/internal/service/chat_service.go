@@ -1111,6 +1111,7 @@ func (s *ChatService) SendMessage(ctx context.Context, userID, sessionID uuid.UU
 		return nil, chatWriteError(err)
 	}
 	s.attachUsageMessage(ctx, generated.usageRecordIDs, assistantMessage)
+	s.persistPendingSummary(ctx, session, generated.pendingSummary)
 
 	return &dto.SendChatMessageResponse{
 		ClientRequestID:  clientRequestID.String(),
@@ -1250,6 +1251,7 @@ func (s *ChatService) SendMessageStream(
 		return chatWriteError(err)
 	}
 	s.attachUsageMessage(ctx, generated.usageRecordIDs, assistantMessage)
+	s.persistPendingSummary(ctx, session, generated.pendingSummary)
 
 	return sink.Done(&dto.SendChatMessageResponse{
 		ClientRequestID:  clientRequestID.String(),
@@ -1438,6 +1440,7 @@ func (s *ChatService) RegenerateMessage(ctx context.Context, userID, sessionID, 
 		return nil, chatWriteError(err)
 	}
 	s.attachUsageMessage(ctx, generated.usageRecordIDs, assistantMessage)
+	s.persistPendingSummary(ctx, session, generated.pendingSummary)
 
 	return &dto.RegenerateChatMessageResponse{
 		Message:        toChatMessageResponse(assistantMessage),
@@ -1523,6 +1526,7 @@ func (s *ChatService) EditMessageAndRegenerate(
 		return nil, chatWriteError(err)
 	}
 	s.attachUsageMessage(ctx, generated.usageRecordIDs, assistantMessage)
+	s.persistPendingSummary(ctx, session, generated.pendingSummary)
 	return &dto.SendChatMessageResponse{
 		ClientRequestID:  clientRequestID.String(),
 		UserMessage:      toChatMessageResponse(userMessage),
@@ -1561,6 +1565,9 @@ type generatedChatAnswer struct {
 	// answer. They are created before the assistant message exists, so the
 	// persistence sites attach the message id afterwards.
 	usageRecordIDs []uuid.UUID
+	// pendingSummary holds a newly generated rolling summary to persist only
+	// after the message write transaction commits.
+	pendingSummary *pendingContextSummary
 }
 
 // answerHooks lets the streaming path observe generation without forking it.
@@ -1699,6 +1706,11 @@ func (s *ChatService) generateAnswerWithHooks(
 		s.metrics.RecordChatTiming(ctx, timing)
 	}()
 
+	ctxBudget := s.chatContextBudget()
+	var usageRecords []uuid.UUID
+	conversationSummary, pendingSummary, summaryUsageID := s.resolveConversationSummary(ctx, userID, session, history, ctxBudget)
+	usageRecords = appendUsageRecord(usageRecords, summaryUsageID)
+
 	// Classification is itself a chat provider call, and it is the first one to
 	// break when the provider is down, so its outcome is recorded too. Without
 	// this the diagnostics page would report zero provider failures during an
@@ -1708,9 +1720,8 @@ func (s *ChatService) generateAnswerWithHooks(
 		return generatedChatAnswer{}, err
 	}
 	intentStart := time.Now()
-	intent, intentUsage, err := classifyChatIntentWithScope(ctx, s.chatProvider, question, history, s.cfg.ChatHistoryLimit, intentScope)
+	intent, intentUsage, err := classifyChatIntentWithContext(ctx, s.chatProvider, question, history, ctxBudget, intentScope, conversationSummary)
 	s.metrics.RecordProviderResult(ctx, observability.ProviderChat, err)
-	var usageRecords []uuid.UUID
 	if err != nil {
 		return generatedChatAnswer{}, apperror.Wrap(500, "CHAT_COMPLETION_FAILED", "回答生成失败，请稍后重试", err)
 	}
@@ -1726,9 +1737,9 @@ func (s *ChatService) generateAnswerWithHooks(
 				return generatedChatAnswer{}, err
 			}
 		}
-		messages := buildConversationAnswerMessages(question, history, s.cfg.ChatHistoryLimit)
+		messages := buildConversationAnswerMessagesWithContext(question, history, ctxBudget, conversationSummary)
 		if intent.Intent == chatIntentGeneral {
-			messages = buildGeneralAnswerMessages(question, history, s.cfg.ChatHistoryLimit)
+			messages = buildGeneralAnswerMessagesWithContext(question, history, ctxBudget, conversationSummary)
 		}
 		answerStart := time.Now()
 		answer, firstToken, usage, err := s.complete(ctx, messages, hooks.onDelta)
@@ -1759,6 +1770,7 @@ func (s *ChatService) generateAnswerWithHooks(
 			// No retrievalQuery: these turns never reach retrieval, and an empty
 			// one keeps them out of rewrite clustering entirely.
 			usageRecordIDs: usageRecords,
+			pendingSummary: pendingSummary,
 		}, nil
 	}
 
@@ -1821,7 +1833,7 @@ func (s *ChatService) generateAnswerWithHooks(
 		var usage chatcore.Usage
 		answerStart := time.Now()
 		_, promptSpan := observability.Start(ctx, "rag.prompt", attribute.Int("rag.context_chunk_count", len(searchRes.Items)))
-		messages := buildAnswerMessagesWithConfig(question, searchRes.Items, history, s.cfg.ChatHistoryLimit, answerConfig)
+		messages := buildAnswerMessagesWithContext(question, searchRes.Items, history, ctxBudget, answerConfig, conversationSummary)
 		promptSpan.End()
 		answer, firstToken, usage, err = s.completeWithOptions(ctx, messages, streamHook, chatcore.Options{Model: answerConfig.Model, Temperature: answerConfig.Temperature})
 		timing.FirstToken = firstToken
@@ -1877,6 +1889,7 @@ func (s *ChatService) generateAnswerWithHooks(
 		retrievalQuery: retrievalQuery,
 		answerStatus:   answerStatus,
 		usageRecordIDs: usageRecords,
+		pendingSummary: pendingSummary,
 	}, nil
 }
 
@@ -2040,13 +2053,22 @@ func classifyChatIntentWithUsage(ctx context.Context, provider chatcore.Provider
 	return classifyChatIntentWithScope(ctx, provider, question, history, historyLimit, intentKnowledgeBaseScope{})
 }
 
-func classifyChatIntentWithScope(ctx context.Context, provider chatcore.Provider, question string, history []model.ChatMessage, historyLimit int, scope intentKnowledgeBaseScope) (decisionResult chatIntentDecision, spent chatcore.Usage, retErr error) {
+func classifyChatIntentWithScope(ctx context.Context, provider chatcore.Provider, question string, history []model.ChatMessage, historyLimit int, scope intentKnowledgeBaseScope) (chatIntentDecision, chatcore.Usage, error) {
+	return classifyChatIntentWithContext(ctx, provider, question, history, chatContextBudget{
+		HistoryLimit:             historyLimit,
+		HistoryTokenBudget:       defaultChatHistoryTokenBudget,
+		IntentHistoryTokenBudget: defaultChatIntentHistoryTokenBudget,
+		ContextTokenBudget:       defaultChatContextTokenBudget,
+	}, scope, "")
+}
+
+func classifyChatIntentWithContext(ctx context.Context, provider chatcore.Provider, question string, history []model.ChatMessage, budget chatContextBudget, scope intentKnowledgeBaseScope, summary string) (decisionResult chatIntentDecision, spent chatcore.Usage, retErr error) {
 	ctx, span := observability.Start(ctx, "rag.intent")
 	defer func() { observability.Finish(span, retErr) }()
 	var raw string
 	var usage chatcore.Usage
 	var err error
-	messages := buildIntentClassificationMessagesWithScope(question, history, historyLimit, scope)
+	messages := buildIntentClassificationMessagesWithContext(question, history, budget, scope, summary)
 	if reporter, ok := provider.(chatcore.UsageProvider); ok {
 		raw, usage, err = reporter.ChatWithUsage(ctx, messages)
 	} else {
@@ -2308,6 +2330,13 @@ func buildIntentClassificationMessages(question string, history []model.ChatMess
 }
 
 func buildIntentClassificationMessagesWithScope(question string, history []model.ChatMessage, historyLimit int, scope intentKnowledgeBaseScope) []chatcore.Message {
+	return buildIntentClassificationMessagesWithContext(question, history, chatContextBudget{
+		HistoryLimit:             historyLimit,
+		IntentHistoryTokenBudget: defaultChatIntentHistoryTokenBudget,
+	}, scope, "")
+}
+
+func buildIntentClassificationMessagesWithContext(question string, history []model.ChatMessage, budget chatContextBudget, scope intentKnowledgeBaseScope, summary string) []chatcore.Message {
 	cleanedHints := make([]intentKnowledgeBaseHint, 0, min(len(scope.Hints), maxIntentKnowledgeBaseHints))
 	for _, raw := range scope.Hints {
 		hint, ok := sanitizeIntentKnowledgeBaseHint(raw)
@@ -2341,10 +2370,22 @@ func buildIntentClassificationMessagesWithScope(question string, history []model
 		)
 	}
 
-	messages := []chatcore.Message{
-		{Role: "system", Content: strings.Join(systemLines, "\n")},
+	intentBudget := budget.IntentHistoryTokenBudget
+	if intentBudget <= 0 {
+		intentBudget = defaultChatIntentHistoryTokenBudget
 	}
-	messages = append(messages, recentChatHistory(history, historyLimit)...)
+	summaryBudget, historyBudget := allocateSummaryAndHistoryBudget(intentBudget, maxSummaryTokensForIntent, summary)
+	sysPrompt := appendContextSummaryToSystemPrompt(strings.Join(systemLines, "\n"), summary, summaryBudget)
+
+	intentLimit := budget.HistoryLimit
+	if intentLimit > maxIntentHistoryMessages {
+		intentLimit = maxIntentHistoryMessages
+	}
+	recent, _ := selectHistoryWindow(history, intentLimit, historyBudget, maxIntentHistoryMessageTokens)
+
+	messages := make([]chatcore.Message, 0, 2+len(recent))
+	messages = append(messages, chatcore.Message{Role: "system", Content: sysPrompt})
+	messages = append(messages, recent...)
 
 	var userPrompt strings.Builder
 	if len(cleanedHints) > 0 {
