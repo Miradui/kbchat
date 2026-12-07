@@ -42,7 +42,7 @@ func TestPostgresRetiredFeaturesMigrationPreservesHistoricalChatData(t *testing.
 		t.Fatal(err)
 	}
 	source := model.ChatSession{UserID: user.ID, KnowledgeBaseID: kb.ID, ScopeMode: "manual", Title: "source"}
-	if err := db.Create(&source).Error; err != nil {
+	if err := db.Select("ID", "UserID", "KnowledgeBaseID", "ScopeMode", "Title").Create(&source).Error; err != nil {
 		t.Fatal(err)
 	}
 	sourceMessage := model.ChatMessage{SessionID: source.ID, Role: "assistant", Content: "source answer"}
@@ -51,7 +51,7 @@ func TestPostgresRetiredFeaturesMigrationPreservesHistoricalChatData(t *testing.
 	}
 	branch := model.ChatSession{UserID: user.ID, KnowledgeBaseID: kb.ID, ScopeMode: "manual", Title: "historical branch",
 		BranchFromSessionID: &source.ID, BranchFromMessageID: &sourceMessage.ID}
-	if err := db.Create(&branch).Error; err != nil {
+	if err := db.Select("ID", "UserID", "KnowledgeBaseID", "ScopeMode", "Title", "BranchFromSessionID", "BranchFromMessageID").Create(&branch).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec("UPDATE chat_sessions SET branch_request_id = ? WHERE id = ?", uuid.New(), branch.ID).Error; err != nil {
