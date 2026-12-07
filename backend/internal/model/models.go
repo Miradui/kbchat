@@ -233,24 +233,25 @@ type DocumentChunk struct {
 }
 
 type ChatSession struct {
-	DocumentScope       datatypes.JSON             `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
-	BranchFromSessionID *uuid.UUID                 `gorm:"type:uuid;index" json:"-"`
-	BranchFromMessageID *uuid.UUID                 `gorm:"type:uuid" json:"-"`
-	ScopeMode           string                     `gorm:"size:16;not null;default:manual" json:"scopeMode"`
-	KnowledgeBaseLinks  []ChatSessionKnowledgeBase `gorm:"foreignKey:SessionID;constraint:OnDelete:CASCADE" json:"-"`
-	ID                  uuid.UUID                  `gorm:"type:uuid;primaryKey" json:"id"`
-	UserID              uuid.UUID                  `gorm:"type:uuid;not null;index" json:"userId"`
-	User                User                       `gorm:"foreignKey:UserID" json:"-"`
-	KnowledgeBaseID     uuid.UUID                  `gorm:"type:uuid;not null;index" json:"knowledgeBaseId"`
-	KnowledgeBase       KnowledgeBase              `gorm:"foreignKey:KnowledgeBaseID" json:"-"`
+	DocumentScope                datatypes.JSON             `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
+	BranchFromSessionID          *uuid.UUID                 `gorm:"type:uuid;index" json:"-"`
+	BranchFromMessageID          *uuid.UUID                 `gorm:"type:uuid" json:"-"`
+	ScopeMode                    string                     `gorm:"size:16;not null;default:manual" json:"scopeMode"`
+	KnowledgeBaseLinks           []ChatSessionKnowledgeBase `gorm:"foreignKey:SessionID;constraint:OnDelete:CASCADE" json:"-"`
+	ID                           uuid.UUID                  `gorm:"type:uuid;primaryKey" json:"id"`
+	UserID                       uuid.UUID                  `gorm:"type:uuid;not null;index" json:"userId"`
+	User                         User                       `gorm:"foreignKey:UserID" json:"-"`
+	KnowledgeBaseID              uuid.UUID                  `gorm:"type:uuid;not null;index" json:"knowledgeBaseId"`
+	KnowledgeBase                KnowledgeBase              `gorm:"foreignKey:KnowledgeBaseID" json:"-"`
 	Title                        string                     `gorm:"size:255" json:"title"`
+	HistoryRevision              int64                      `gorm:"type:bigint;not null;default:0" json:"-"`
 	ContextSummary               string                     `gorm:"type:text;not null;default:''" json:"-"`
 	ContextSummaryUntilMessageID *uuid.UUID                 `gorm:"type:uuid" json:"-"`
 	ContextSummaryUpdatedAt      *time.Time                 `json:"-"`
 	CreatedAt                    time.Time                  `json:"createdAt"`
-	UpdatedAt           time.Time                  `json:"updatedAt"`
-	ArchivedAt          *time.Time                 `gorm:"index" json:"archivedAt"`
-	DeletedAt           gorm.DeletedAt             `gorm:"index" json:"-"`
+	UpdatedAt                    time.Time                  `json:"updatedAt"`
+	ArchivedAt                   *time.Time                 `gorm:"index" json:"archivedAt"`
+	DeletedAt                    gorm.DeletedAt             `gorm:"index" json:"-"`
 }
 
 func (s *ChatSession) BeforeCreate(_ *gorm.DB) error {

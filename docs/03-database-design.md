@@ -317,6 +317,7 @@ CREATE TABLE chat_sessions (
     knowledge_base_id UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
     scope_mode VARCHAR(16) NOT NULL DEFAULT 'manual' CHECK (scope_mode IN ('auto', 'manual')),
     title VARCHAR(255),
+    history_revision BIGINT NOT NULL DEFAULT 0,
     context_summary TEXT NOT NULL DEFAULT '',
     context_summary_until_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
     context_summary_updated_at TIMESTAMPTZ NULL,
@@ -599,3 +600,11 @@ USING paradedb (
 ## 会话滚动摘要（052）
 
 `052_chat_session_context_summary.sql` 为 `chat_sessions` 新增 `context_summary TEXT NOT NULL DEFAULT ''`、`context_summary_until_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL` 与 `context_summary_updated_at TIMESTAMPTZ`，可重复执行，旧会话默认为空摘要无需回填。新代码启动只读校验会检查这三个字段存在，已有库须在升级启动前显式执行迁移 052。
+
+## 会话历史修订号（053）
+
+`053_chat_session_history_revision.sql` 增加内部字段 `history_revision BIGINT NOT NULL DEFAULT 0`。编辑或截断历史在消息写入的同一事务内递增；普通追加问答、追加重生成回答、标题/反馈修改、失败事务和幂等重放不递增。该字段不进入公共 API。
+
+后台摘要在锁定会话行的短事务内读取修订号、现有摘要与有序历史，事务外调用模型。写回在同一会话行锁内核对修订号、新锚点归属及存活，并在 Go 侧按 `(CreatedAt, ID)` 判断新锚点严格晚于已有有效锚点；旧锚点为空或对应消息不存在时不限制前进位置。过期、同锚点及倒退结果跳过，不能覆盖有效摘要。编辑覆盖摘要锚点时整段清空，否则保留锚点之前的整段摘要。
+
+053 的 `DO $$` 块只在目标表尚无 `history_revision` 列时加列，并清空旧的三个派生摘要字段；聊天原文保留，摘要按需重建。重复执行已应用的053不清除之后生成的摘要。升级须停止旧写入者，旧程序不认识修订号，不能与新程序重叠运行。

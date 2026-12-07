@@ -335,13 +335,82 @@ func (s *ChatService) scheduleRollingSummary(userID uuid.UUID, session *model.Ch
 	if !budget.SummaryEnabled || session == nil || session.ID == uuid.Nil || s.chatProvider == nil || s.chats == nil {
 		return
 	}
-	valid := validChatHistoryMessages(updatedHistory)
-	if len(valid) == 0 {
+	// Avoid a goroutine, row lock, or transcript read for the usual short turn.
+	if _, delta, _ := rollingSummaryDelta(session, updatedHistory, budget); len(delta) == 0 {
 		return
+	}
+	sessionID := session.ID
+	auxModel := s.auxChatModel()
+
+	s.summaryMu.Lock()
+	if s.summaryInFlight == nil {
+		s.summaryInFlight = make(map[uuid.UUID]bool)
+	}
+	if s.summaryInFlight[sessionID] {
+		s.summaryMu.Unlock()
+		return
+	}
+	s.summaryInFlight[sessionID] = true
+	s.summaryWG.Add(1)
+	s.summaryMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.summaryMu.Lock()
+			delete(s.summaryInFlight, sessionID)
+			s.summaryMu.Unlock()
+			s.summaryWG.Done()
+		}()
+
+		bgCtx, cancel := context.WithTimeout(context.Background(), asyncSummaryTimeout)
+		defer cancel()
+
+		snapshot, err := s.chats.LoadSummarySnapshot(bgCtx, userID, sessionID)
+		if err != nil {
+			zap.L().Warn("load async rolling context summary snapshot failed", zap.String("sessionId", sessionID.String()), zap.Error(err))
+			return
+		}
+		if snapshot == nil {
+			return
+		}
+		existingSummary, delta, anchorID := rollingSummaryDelta(&snapshot.Session, snapshot.Messages, budget)
+		if len(delta) == 0 {
+			return
+		}
+
+		summaryStart := time.Now()
+		newSummary, usage, err := summarizeConversationOverflow(bgCtx, s.chatProvider, existingSummary, delta, auxModel)
+		if err != nil {
+			zap.L().Warn("async rolling context summary failed",
+				zap.String("sessionId", sessionID.String()),
+				zap.Error(err),
+			)
+			return
+		}
+		s.recordUsage(bgCtx, userID, &snapshot.Session, "summary", usage, time.Since(summaryStart))
+		newSummary = truncateRunes(strings.TrimSpace(newSummary), maxPersistedSummaryRunes)
+		if newSummary == "" {
+			return
+		}
+		if _, err := s.chats.TryUpdateSessionContextSummary(bgCtx, userID, sessionID, snapshot.Session.HistoryRevision, newSummary, anchorID, time.Now()); err != nil {
+			zap.L().Warn("persist async rolling context summary failed",
+				zap.String("sessionId", sessionID.String()),
+				zap.Error(err),
+			)
+		}
+	}()
+}
+
+// rollingSummaryDelta is used for both the cheap scheduling hint and the
+// authoritative database snapshot. Only the latter supplies model input.
+func rollingSummaryDelta(session *model.ChatSession, history []model.ChatMessage, budget chatContextBudget) (string, []model.ChatMessage, uuid.UUID) {
+	valid := validChatHistoryMessages(history)
+	if len(valid) == 0 {
+		return "", nil, uuid.Nil
 	}
 	_, overflow := selectHistoryWindow(valid, budget.HistoryLimit, budget.HistoryTokenBudget, maxAnswerHistoryMessageTokens)
 	if len(overflow) == 0 {
-		return
+		return "", nil, uuid.Nil
 	}
 
 	existingSummary := ""
@@ -359,94 +428,21 @@ func (s *ChatService) scheduleRollingSummary(userID uuid.UUID, session *model.Ch
 
 	lastOverflowIdx := len(overflow) - 1
 	if summaryIdxInValid >= lastOverflowIdx {
-		return
+		return "", nil, uuid.Nil
 	}
 	delta := append([]model.ChatMessage(nil), overflow[summaryIdxInValid+1:]...)
 	if len(delta) == 0 {
-		return
+		return "", nil, uuid.Nil
 	}
 	deltaTokens := 0
 	for _, msg := range delta {
 		deltaTokens += estimateChatTokens(msg.Content) + chatMessageOverheadTokens
 	}
 	if len(delta) < minSummaryDeltaMessages && deltaTokens < minSummaryDeltaTokens {
-		return
+		return "", nil, uuid.Nil
 	}
 
-	sessionID := session.ID
-	kbID := session.KnowledgeBaseID
-	anchorID := overflow[lastOverflowIdx].ID
-	auxModel := s.auxChatModel()
-
-	s.summaryMu.Lock()
-	if s.summaryInFlight == nil {
-		s.summaryInFlight = make(map[uuid.UUID]bool)
-	}
-	if s.summaryEpoch == nil {
-		s.summaryEpoch = make(map[uuid.UUID]uint64)
-	}
-	if s.summaryInFlight[sessionID] {
-		s.summaryMu.Unlock()
-		return
-	}
-	epoch := s.summaryEpoch[sessionID]
-	s.summaryInFlight[sessionID] = true
-	s.summaryWG.Add(1)
-	s.summaryMu.Unlock()
-
-	go func() {
-		defer func() {
-			s.summaryMu.Lock()
-			delete(s.summaryInFlight, sessionID)
-			s.summaryMu.Unlock()
-			s.summaryWG.Done()
-		}()
-
-		bgCtx, cancel := context.WithTimeout(context.Background(), asyncSummaryTimeout)
-		defer cancel()
-
-		summaryStart := time.Now()
-		newSummary, usage, err := summarizeConversationOverflow(bgCtx, s.chatProvider, existingSummary, delta, auxModel)
-		if err != nil {
-			zap.L().Warn("async rolling context summary failed",
-				zap.String("sessionId", sessionID.String()),
-				zap.Error(err),
-			)
-			return
-		}
-		snapshotSession := &model.ChatSession{ID: sessionID, KnowledgeBaseID: kbID}
-		s.recordUsage(bgCtx, userID, snapshotSession, "summary", usage, time.Since(summaryStart))
-		newSummary = truncateRunes(strings.TrimSpace(newSummary), maxPersistedSummaryRunes)
-		if newSummary == "" {
-			return
-		}
-		// Discard the summary if the session was edited/truncated while the
-		// background LLM call was in flight.
-		s.summaryMu.Lock()
-		stale := s.summaryEpoch[sessionID] != epoch
-		s.summaryMu.Unlock()
-		if stale {
-			return
-		}
-		if err := s.chats.UpdateSessionContextSummary(bgCtx, sessionID, newSummary, &anchorID, time.Now()); err != nil {
-			zap.L().Warn("persist async rolling context summary failed",
-				zap.String("sessionId", sessionID.String()),
-				zap.Error(err),
-			)
-		}
-	}()
-}
-
-func (s *ChatService) invalidateInFlightSummary(sessionID uuid.UUID) {
-	if sessionID == uuid.Nil {
-		return
-	}
-	s.summaryMu.Lock()
-	if s.summaryEpoch == nil {
-		s.summaryEpoch = make(map[uuid.UUID]uint64)
-	}
-	s.summaryEpoch[sessionID]++
-	s.summaryMu.Unlock()
+	return existingSummary, delta, overflow[lastOverflowIdx].ID
 }
 
 // WaitBackgroundSummaries waits for any in-flight asynchronous rolling summary

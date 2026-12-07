@@ -331,7 +331,7 @@ func TestEditMessageInvalidatesOrPreservesRollingSummaryByAnchor(t *testing.T) {
 
 	// Anchor summary at msgs[1] (end of turn 1).
 	now := time.Now()
-	if err := repository.NewChatRepository(db).UpdateSessionContextSummary(ctx, session.ID, "第一轮摘要", &msgs[1].ID, now); err != nil {
+	if _, err := repository.NewChatRepository(db).TryUpdateSessionContextSummary(ctx, user.ID, session.ID, 0, "第一轮摘要", msgs[1].ID, now); err != nil {
 		t.Fatal(err)
 	}
 
@@ -429,7 +429,7 @@ func TestFailedEditDoesNotOverwritePersistedSummary(t *testing.T) {
 	// overflow messages (with HistoryLimit=2) and triggers a new summary call,
 	// while the subsequent intent call fails.
 	now := time.Now().UTC()
-	if err := repository.NewChatRepository(db).UpdateSessionContextSummary(ctx, session.ID, "原会话已提交摘要", &msgs[7].ID, now); err != nil {
+	if _, err := repository.NewChatRepository(db).TryUpdateSessionContextSummary(ctx, user.ID, session.ID, 0, "原会话已提交摘要", msgs[7].ID, now); err != nil {
 		t.Fatal(err)
 	}
 

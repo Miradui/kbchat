@@ -154,28 +154,6 @@ func (r *ChatRepository) UpdateSessionTitle(ctx context.Context, sessionID uuid.
 		}).Error
 }
 
-func (r *ChatRepository) UpdateSessionContextSummary(
-	ctx context.Context,
-	sessionID uuid.UUID,
-	summary string,
-	untilMessageID *uuid.UUID,
-	updatedAt time.Time,
-) error {
-	var ts *time.Time
-	if untilMessageID != nil && strings.TrimSpace(summary) != "" {
-		t := updatedAt
-		ts = &t
-	}
-	return r.db.WithContext(ctx).
-		Model(&model.ChatSession{}).
-		Where("id = ?", sessionID).
-		Updates(map[string]any{
-			"context_summary":                  summary,
-			"context_summary_until_message_id": untilMessageID,
-			"context_summary_updated_at":       ts,
-		}).Error
-}
-
 func (r *ChatRepository) ArchiveSession(ctx context.Context, sessionID uuid.UUID, archivedAt time.Time) error {
 	return r.db.WithContext(ctx).
 		Model(&model.ChatSession{}).
@@ -1112,7 +1090,10 @@ func (r *ChatRepository) ReplaceMessageTail(
 		summaryInvalidated := false
 		if err := tx.Select("context_summary_until_message_id").
 			Where("id = ?", sessionID).
-			First(&sessionRow).Error; err == nil && sessionRow.ContextSummaryUntilMessageID != nil {
+			First(&sessionRow).Error; err != nil {
+			return err
+		}
+		if sessionRow.ContextSummaryUntilMessageID != nil {
 			summaryInvalidated = *sessionRow.ContextSummaryUntilMessageID == targetMessageID
 			if !summaryInvalidated {
 				for _, removedID := range expectedTailIDs {
@@ -1146,7 +1127,8 @@ func (r *ChatRepository) ReplaceMessageTail(
 			return err
 		}
 		sessionUpdates := map[string]any{
-			"updated_at": time.Now(),
+			"updated_at":       time.Now(),
+			"history_revision": gorm.Expr("history_revision + 1"),
 		}
 		if summaryInvalidated {
 			sessionUpdates["context_summary"] = ""

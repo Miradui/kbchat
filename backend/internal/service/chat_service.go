@@ -34,19 +34,18 @@ type chatRetrievalService interface {
 }
 
 type ChatService struct {
-	evaluations    *EvaluationService
-	cfg            config.Config
-	chats          *repository.ChatRepository
-	knowledgeBases *repository.KnowledgeBaseRepository
-	retrieval      chatRetrievalService
-	chatProvider   chatcore.Provider
-	activities     *ActivityRecorder
-	metrics        *observability.Recorder
+	evaluations     *EvaluationService
+	cfg             config.Config
+	chats           *repository.ChatRepository
+	knowledgeBases  *repository.KnowledgeBaseRepository
+	retrieval       chatRetrievalService
+	chatProvider    chatcore.Provider
+	activities      *ActivityRecorder
+	metrics         *observability.Recorder
 	usage           *repository.ModelUsageRepository
 	users           systemRoleLookup
 	summaryMu       sync.Mutex
 	summaryInFlight map[uuid.UUID]bool
-	summaryEpoch    map[uuid.UUID]uint64
 	summaryWG       sync.WaitGroup
 }
 
@@ -1533,9 +1532,8 @@ func (s *ChatService) EditMessageAndRegenerate(
 		return nil, chatWriteError(err)
 	}
 	s.attachUsageMessage(ctx, generated.usageRecordIDs, assistantMessage)
-	// Bump summary epoch so any in-flight async summary from before this edit
-	// cannot write stale content back, and mirror DB anchor invalidation in memory.
-	s.invalidateInFlightSummary(session.ID)
+	// Mirror anchor invalidation only for the lightweight scheduling precheck.
+	// Database history_revision fences all in-flight summary writes.
 	if session.ContextSummaryUntilMessageID != nil {
 		anchor := *session.ContextSummaryUntilMessageID
 		invalidated := anchor == messageID

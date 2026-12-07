@@ -186,6 +186,7 @@ func validateSchema(ctx context.Context, db *gorm.DB) error {
 			{&model.ChatSession{}, "document_scope", "044_chat_document_scope.sql"},
 			{&model.ChatSession{}, "branch_from_session_id", "036_chat_branches.sql"},
 			{&model.ChatSession{}, "branch_from_message_id", "036_chat_branches.sql"},
+			{&model.ChatSession{}, "history_revision", "053_chat_session_history_revision.sql"},
 			{&model.ChatSession{}, "context_summary", "052_chat_session_context_summary.sql"},
 			{&model.ChatSession{}, "context_summary_until_message_id", "052_chat_session_context_summary.sql"},
 			{&model.ChatSession{}, "context_summary_updated_at", "052_chat_session_context_summary.sql"},

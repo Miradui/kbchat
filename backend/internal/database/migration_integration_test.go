@@ -78,6 +78,16 @@ func TestPostgresMigrationsSatisfyStartupSchema(t *testing.T) {
 	if err := EnsureSchema(ctx, db); err != nil {
 		t.Fatalf("repeated context summary migration rejected: %v", err)
 	}
+	if err := db.Exec("ALTER TABLE chat_sessions DROP COLUMN history_revision").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureSchema(ctx, db); err == nil || !strings.Contains(err.Error(), "053_chat_session_history_revision.sql") {
+		t.Fatalf("expected missing history revision rejection: %v", err)
+	}
+	executeTestMigration(t, db, "053_chat_session_history_revision.sql")
+	if err := EnsureSchema(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Exec("ALTER TABLE documents DROP CONSTRAINT documents_status_check").Error; err != nil {
 		t.Fatal(err)
 	}

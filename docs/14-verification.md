@@ -126,6 +126,23 @@ repository 的测试 schema 使用 `rag_it_<UTC 时间戳>_<随机>`，连接带
 
 ## 已有证据索引
 
+### BUG-SUMMARY-001：异步摘要历史修订保护（2026-12-07）
+
+状态：本地实现、集成验证和独立审查通过。基线为干净的 `dev@698758076f5bfe261765e5c98c0d32a691d21fab`，Bugfix / L3。用户批准数据库修订号、同会话行锁及权威快照，并要求短对话轻量预判、Go 侧锚点比较和053首次加列才清空摘要。子查询排序作为独立变更交付。当前内容身份见 `output/summary-rank-20261207/summary-candidate.json`，提交回执另存同目录；派生验证记录和交接在最终内容清单中更新，不用于证明运行行为。
+
+实现：短对话无摘要查询；后台重新读取版本和历史的一致快照。编辑同事务递增 `history_revision`；写回在会话锁内检查版本、锚点归属及严格前进，过期结果不影响已完成回答。053首次加列时清空旧派生摘要，重复执行保留新摘要；完整合同见数据库/RAG规范。
+
+| 验收 | 结果 |
+| --- | --- |
+| C01 行为 | 用户四项补充中的摘要三项均落实；公共API/依赖不变，需显式053迁移；单实例发布边界保持 |
+| C02 构建 | Go 1.27.4，`go vet ./...`、`go build ./...`通过 |
+| C03 Red/Break | 旧版隔离副本同ID编辑后旧摘要回写目标Red；隔离撤掉revision判断、会话行锁、053条件清空保护均产生目标失败，分别见 `summary-red.log`、`summary-break-revision.log`、`summary-break-lock.log`、`summary-break-migration.log` |
+| C04 回归 | 后端 `go test ./... -count=1` 26个测试包通过；摘要/service/repository/database相关 `-race` 含专用PG通过；短对话零查询、权威快照重新判阈值、同ID编辑、NULL/失联旧锚点、等时不同格式、失败回滚等夹具通过 |
+| C05 数据库 | 本任务独立ParadeDB v0.26.8-pg16，55份SQL完整迁移和044起重放、缺053启动拒绝、053首次清空/重跑保留通过；两连接池明确锁等待后版本/进度拒绝和快照一致、真实外键下同ID编辑两种提交顺序通过 |
+| C06 审查/边界 | backend `summary_revision_impl`实现并完成夹具/race；主代理补PG实际编辑顺序测试、运行全量/PG/Break并集成文档；独立reviewer `summary_revision_review`对16个冻结源码/合同文件无发现，独立定向测试通过。未推送、未查询CI、未部署；未访问业务库/真实模型，前端未变不重复浏览器检查 |
+
+运行命令及完整日志保存在被Git忽略的 `output/summary-rank-20261207/`（`summary-full.log`、`summary-race.log`、`summary-pg.log`、`summary-pg-final.log`）。测试子进程移除继承的所有真实入口，只为数据库检查设置本任务新建容器的DSN；不代表业务库已升级。无新增LESSONS事项。
+
 ### OPT-BATCH1-001：第一批可靠性修复与工程整理（2026-12-01）
 
 状态：本地实现、集成检查与独立审查完成，AUD-026关闭。资源预算提交 `cd488ac`、刷新修复 `acd393d`、月份测试修复 `d586ebc`；工程文档提交回执见本批交付和 `output/opt-batch1-20261201/final-manifest.json`。用户批准文档列表刷新两项修复、文档资源预算，以及当前交接/待办/协作规则整理。基线为干净的 `dev@7b45883b93b73ae6e539ef9bd2b6a6fcce8c16e6`；行为部分为 Bugfix / L3，独立工程文档为 Documentation / L1。RAG调参、旧环境BM25升级演练、推送和部署不在本批范围。
