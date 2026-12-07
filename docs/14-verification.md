@@ -126,9 +126,24 @@ repository 的测试 schema 使用 `rag_it_<UTC 时间戳>_<随机>`，连接带
 
 ## 已有证据索引
 
+### BUG-SUBQUERY-001：多子查询按局部排名合并（2026-12-07）
+
+状态：本地实现、集成验证及独立审查通过。独立基线为 `dev@a6f4b62a364551fecdfaeb190e11d4c2fa7e5368`，Bugfix / L2。范围为跨子查询合并、公平首轮、去重、文档软上限与引用一致性；不改变单次检索阈值、不新增模型调用。候选源码及合同身份见 `output/summary-rank-20261207/subquery-candidate.json`，提交回执另存同目录。
+
+| 验收 | 结果 |
+| --- | --- |
+| C01 行为 | 移除重复候选取最高原始分和全局混比分数排序；按局部排名轮询，首轮重复跳过不耗名额，首个代表必要时软放开cap，随后按cap选择和不足回填；cap<=0不限制；重复chunk保留一份按rank/query选定的完整DTO |
+| C02 构建 | `go vet ./...`、`go build ./...`通过，无API字段/数据库/依赖变更 |
+| C03 Red/Break | 旧版 `TestSubQueryRanksIgnoreRawScoreScales` 精排分布悬殊与未精排BM25高分均目标失败；相同测试在候选隔离副本转绿。将重复处理改成提前结束轮次、将非正cap强制为1的隔离Break均目标失败，见 `subquery-red.log`、`subquery-green.log`、`subquery-break-duplicate.log`、`subquery-break-cap.log` |
+| C04 回归 | `go test ./... -count=1` 含专用PG的26个测试包通过；实现者service全量、子查询race通过；独立reviewer运行7个顶层子查询测试及子项通过。覆盖全部成功/关闭/全部fallback/混合分数变化不变性、代表DTO、空/重复/小预算/cap回填、单查询直返、strict及JSON/SSE Prompt/citations顺序 |
+| C05 实际边界 | 模型为夹具，不声明真实回答准确率或时延改善；真实数据库仅本次独立测试容器，无业务数据操作。前端未变，不重复浏览器检查 |
+| C06 审查/交付 | backend `subquery_rank_impl`负责3个Go文件并执行受影响检查；主代理核对diff、运行整合全量/vet/build/Red转绿/Break、同步规范；新reviewer `subquery_rank_review`只读审查5个冻结源码/合同文件，无发现。未推送、未查询远端CI、未部署 |
+
+首次strict测试错误地预期不持久化assistant行；核对现有失败对账逻辑后，修正测试为验证 `retrieval_failed` 诊断行、空引用、无最终回答模型调用及SSE输出，复测通过，产品失败行为未改。日志在被Git忽略的 `output/summary-rank-20261207/subquery-full.log` 等文件。无新增LESSONS事项。
+
 ### BUG-SUMMARY-001：异步摘要历史修订保护（2026-12-07）
 
-状态：本地实现、集成验证和独立审查通过。基线为干净的 `dev@698758076f5bfe261765e5c98c0d32a691d21fab`，Bugfix / L3。用户批准数据库修订号、同会话行锁及权威快照，并要求短对话轻量预判、Go 侧锚点比较和053首次加列才清空摘要。子查询排序作为独立变更交付。当前内容身份见 `output/summary-rank-20261207/summary-candidate.json`，提交回执另存同目录；派生验证记录和交接在最终内容清单中更新，不用于证明运行行为。
+状态：本地实现、集成验证和独立审查通过，已提交 `a6f4b62`。基线为干净的 `dev@698758076f5bfe261765e5c98c0d32a691d21fab`，Bugfix / L3。用户批准数据库修订号、同会话行锁及权威快照，并要求短对话轻量预判、Go 侧锚点比较和053首次加列才清空摘要。子查询排序作为独立变更交付。当前内容身份见 `output/summary-rank-20261207/summary-candidate.json`，提交回执另存同目录；派生验证记录和交接在最终内容清单中更新，不用于证明运行行为。
 
 实现：短对话无摘要查询；后台重新读取版本和历史的一致快照。编辑同事务递增 `history_revision`；写回在会话锁内检查版本、锚点归属及严格前进，过期结果不影响已完成回答。053首次加列时清空旧派生摘要，重复执行保留新摘要；完整合同见数据库/RAG规范。
 

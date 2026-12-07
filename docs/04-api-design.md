@@ -2287,6 +2287,8 @@ assistant 消息为 `{ "messageId", "rating", "reason", "comment", "updatedAt" }
 
 如果模型判断用户问题需要知识库事实依据，服务端使用 `standaloneQuery` 执行向量召回、Rerank 和最终回答。分类结果解析失败时，默认按知识库问题处理，并使用原始问题作为 `standaloneQuery`。
 
+知识型分类可额外输出最多3条去重 `standaloneQueries`。各子查询先按现行精排/降级和阈值合同产生有序结果，随后按局部排名轮询去重、首轮保留各子问题候选机会，并应用全局单文档软上限，最终总数仍不超过生效的TopK；详细规则见 [多子查询结果合并](05-rag-pipeline.md#多子查询结果合并)。聊天citations顺序与最终Prompt一致，不承诺跨子查询按原始 `rerankScore` 全局降序。每个chunk保留一份真实出现记录的分数；任一子查询降级则整轮标记 `rerankFallback.used=true`，其余实际精排成功的出现记录可保留自身分数。公共请求/响应字段不因该合并增加。
+
 请求：
 
 ```json

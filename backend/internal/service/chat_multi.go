@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"sort"
 
 	"github.com/google/uuid"
 	"kbchat/backend/internal/access"
@@ -97,8 +96,8 @@ func (s *ChatService) searchSession(ctx context.Context, userID uuid.UUID, sessi
 
 // searchSessionWithSubQueries executes one or more decomposed sub-queries
 // against the session scope. Single-query turns call searchSession directly
-// with zero overhead; multi-query turns deduplicate chunks by ChunkID keeping
-// the best score, then apply per-document diversity capping and TopK truncation.
+// with zero overhead; multi-query turns share the budget by local rank without
+// comparing scores from different queries or retrieval modes.
 func (s *ChatService) searchSessionWithSubQueries(
 	ctx context.Context,
 	userID uuid.UUID,
@@ -114,8 +113,8 @@ func (s *ChatService) searchSessionWithSubQueries(
 		return s.searchSession(ctx, userID, session, baseReq)
 	}
 
-	bestByChunk := make(map[string]dto.SearchResultResponse)
-	var mergedFallback *dto.RerankFallbackResponse
+	results := make([]*dto.SearchResponse, 0, len(queries))
+	// Automatic scope retrieval updates session links, so keep these sequential.
 	for _, query := range queries {
 		subReq := baseReq
 		subReq.Query = query
@@ -123,28 +122,8 @@ func (s *ChatService) searchSessionWithSubQueries(
 		if err != nil {
 			return nil, err
 		}
-		if res.RerankFallback != nil && mergedFallback == nil {
-			mergedFallback = res.RerankFallback
-		}
-		for _, item := range res.Items {
-			existing, ok := bestByChunk[item.ChunkID]
-			if !ok || searchResultScore(item) > searchResultScore(existing) {
-				bestByChunk[item.ChunkID] = item
-			}
-		}
+		results = append(results, res)
 	}
-
-	merged := make([]dto.SearchResultResponse, 0, len(bestByChunk))
-	for _, item := range bestByChunk {
-		merged = append(merged, item)
-	}
-	sort.Slice(merged, func(i, j int) bool {
-		si, sj := searchResultScore(merged[i]), searchResultScore(merged[j])
-		if si != sj {
-			return si > sj
-		}
-		return merged[i].ChunkID < merged[j].ChunkID
-	})
 
 	if topK <= 0 {
 		topK = s.cfg.RerankTopK
@@ -152,57 +131,5 @@ func (s *ChatService) searchSessionWithSubQueries(
 			topK = 5
 		}
 	}
-	merged = selectDiverseDTOItems(merged, topK, s.cfg.RetrievalMaxChunksPerDoc)
-	return &dto.SearchResponse{
-		Items:          merged,
-		RerankFallback: mergedFallback,
-	}, nil
-}
-
-func searchResultScore(item dto.SearchResultResponse) float64 {
-	if item.RerankScore != nil {
-		return *item.RerankScore
-	}
-	if item.VectorScore > 0 {
-		return item.VectorScore
-	}
-	if item.KeywordScore != nil {
-		return *item.KeywordScore
-	}
-	return 0
-}
-
-func selectDiverseDTOItems(items []dto.SearchResultResponse, topK, maxPerDoc int) []dto.SearchResultResponse {
-	if topK <= 0 || len(items) == 0 {
-		return items
-	}
-	if maxPerDoc <= 0 || len(items) <= topK {
-		if len(items) > topK {
-			return items[:topK]
-		}
-		return items
-	}
-	selected := make([]dto.SearchResultResponse, 0, topK)
-	overflow := make([]dto.SearchResultResponse, 0, len(items))
-	docCounts := make(map[string]int, len(items))
-	for _, item := range items {
-		if item.DocumentID != "" && docCounts[item.DocumentID] >= maxPerDoc {
-			overflow = append(overflow, item)
-			continue
-		}
-		if item.DocumentID != "" {
-			docCounts[item.DocumentID]++
-		}
-		selected = append(selected, item)
-		if len(selected) == topK {
-			return selected
-		}
-	}
-	for _, item := range overflow {
-		selected = append(selected, item)
-		if len(selected) == topK {
-			break
-		}
-	}
-	return selected
+	return mergeSubQueryResults(results, topK, s.cfg.RetrievalMaxChunksPerDoc), nil
 }
