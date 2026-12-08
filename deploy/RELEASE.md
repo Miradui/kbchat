@@ -42,20 +42,19 @@ openssl rand -hex 32
 ./deploy/release.sh backup /secure-backups/kbchat-20261120
 # 切换到新发布包，保留同一env、项目名、网络和具名卷；修改KBCHAT_VERSION。
 ./deploy/release.sh build
-# 仅补齐目标库未执行的完整文件名，示例：
-./deploy/release.sh migrate 049_document_job_traceparent.sql
-# 若退役迁移尚未执行，审阅其删除个人模板正文的影响后再执行：
-# ./deploy/release.sh migrate 049_retire_personal_chat_features.sql
-# 仅在数据库已切换ParadeDB且尚缺050时执行：
-# ./deploy/release.sh migrate 050_paradedb_bm25.sql
-./deploy/release.sh migrate 051_document_resource_limits.sql
+./deploy/release.sh migration-status
+./deploy/release.sh migrate
 ./deploy/release.sh doctor
 ./deploy/release.sh start
 ```
 
-当前最高迁移为051；049仍包含两份不同迁移，不能用“执行过049”代替完整文件记录。runner尚无迁移版本表，维护部署台账。禁止对已有库重放全部SQL；历史002会改变向量维度，049退役迁移会删除个人模板表。Embedding模型/维度切换不是普通启动配置变更，需按部署规范重建向量。
+`migrate` 自动执行所有未登记SQL，`migration-status` 只读显示已完成、待执行或可接管项。`schema_migrations` 按完整文件名、SHA-256、时间及来源跟踪，两份010和两份049分别记录。每份SQL与台账写入在同一事务，失败回滚当前文件，再次运行从缺失项继续；并发迁移通过数据库会话锁串行执行。已登记脚本改动或台账含当前发布包没有的文件会在执行前停止。
 
-上例要求数据库已支持当前扩展。旧pgvector安装到ParadeDB的切换不是`build`或`migrate`自动完成的操作，其完整升级/回退演练仍见 [发布待办](../docs/15-backlog.md#发布与验证)。已完成ParadeDB和050的环境，新增051只扩充文档错误CHECK集合，保留旧值与NULL；应用新程序前先执行缺失的051，启动会明确拒绝缺少该约束的数据库。
+没有台账的旧库在PostgreSQL16上自动比对完整047基线及048–053结构增量，匹配后标记为 `adopted` 再升级；两份049可分别识别，保留原向量维度和已应用053后的摘要。缺损、未知或早于047的旧结构不会被盲目重放，命令报告差异且不创建台账，需按历史版本先修复到支持基线。接管证明结构匹配，不能恢复历史SQL实际执行时间或证明过去数据回填；台账的接管时间不冒充历史执行时间。
+
+自动选择SQL保留原迁移影响：缺失的049退役迁移仍删除个人模板表，053首次增加历史修订号时清空旧派生摘要，聊天原文保留。Embedding模型/维度切换仍按部署规范重建向量。可选 `migrate TARGET.sql` 表示执行至该完整文件名并自动包含缺失前置项，已完成项不重放。
+
+上例要求数据库已支持当前扩展。旧pgvector安装到ParadeDB的切换仍按 [发布待办](../docs/15-backlog.md#发布与验证) 的目标环境步骤完成；迁移命令不会更换数据库镜像。已完成ParadeDB的环境由runner补齐缺失SQL；普通服务启动仍只读检查结构，不隐式升级。
 
 ## 备份与恢复
 

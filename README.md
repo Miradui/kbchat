@@ -58,7 +58,7 @@ chmod 600 deploy/.env.production
 ```
 
 - 默认仅监听本机 `http://127.0.0.1:8088`，公网部署请接入目标环境的 HTTPS 反向代理。
-- **已有数据库升级**请按 [升级步骤](deploy/RELEASE.md#升级) 执行，不要重复运行 `init`。
+- **已有数据库升级**停写备份后运行 `./deploy/release.sh migrate`，自动识别并补齐缺失迁移，无需指定SQL；可先用 `migration-status` 只读查看。首次接管旧库的支持边界见 [升级步骤](deploy/RELEASE.md#升级)。
 
 ## 本地开发与运行
 
@@ -119,7 +119,7 @@ docker compose -f deploy/docker-compose.yml ps
 
 ### 4. 初始化数据库与开发账号
 
-> 以下命令适用于**全新数据库**。已有环境请按 [已有数据库升级](docs/13-deployment.md#73-已有数据库) 逐步执行迁移。
+> `go run ./cmd/migrate` 对新库初始化、对已有台账库自动升级；重复运行跳过已完成SQL。无台账旧库先验证完整结构，支持047及之后的已知SQL结构，详见 [已有数据库升级](docs/13-deployment.md#73-已有数据库)。已有数据升级前先停写备份；下面的seed仅用于本地开发。
 
 ```bash
 cd backend

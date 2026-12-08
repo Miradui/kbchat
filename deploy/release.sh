@@ -68,9 +68,15 @@ case "${1:-status}" in
     "${compose[@]}" run --rm --no-deps backend /app/bin/rag-bootstrap-admin -username "$2" -create
     ;;
   migrate)
-    [[ $# == 2 && "$2" == *.sql && "$2" != */* ]] || { echo "Usage: $0 migrate EXACT_FILENAME.sql" >&2; exit 2; }
+    [[ $# == 1 || ( $# == 2 && "$2" == *.sql && "$2" != */* && "$2" != *\\* ) ]] || { echo "Usage: $0 migrate [TARGET_FILENAME.sql]" >&2; exit 2; }
     require_stopped
-    "${compose[@]}" run --rm --no-deps backend /app/bin/rag-migrate -migration "$2" -timeout 30m
+    migration_args=(-timeout 30m)
+    if [[ $# == 2 ]]; then migration_args+=(-migration "$2"); fi
+    "${compose[@]}" run --rm --no-deps backend /app/bin/rag-migrate "${migration_args[@]}"
+    ;;
+  migration-status)
+    [[ $# == 1 ]] || { echo "Usage: $0 migration-status" >&2; exit 2; }
+    "${compose[@]}" run --rm --no-deps backend /app/bin/rag-migrate -status
     ;;
   start) "${compose[@]}" up -d --wait --wait-timeout 120 ;;
   stop) "${compose[@]}" stop frontend backend ;;
@@ -106,5 +112,5 @@ case "${1:-status}" in
     "${compose[@]}" run --rm --no-deps backend /app/bin/rag-doctor
     echo "Restored; backend remains stopped. Verify with the matching image version."
     ;;
-  *) echo "Usage: $0 {build|init|admin USERNAME|migrate FILE.sql|start|stop|status|doctor|backup NEW_DIR|restore BACKUP_DIR}" >&2; exit 2 ;;
+  *) echo "Usage: $0 {build|init|admin USERNAME|migrate [TARGET.sql]|migration-status|start|stop|status|doctor|backup NEW_DIR|restore BACKUP_DIR}" >&2; exit 2 ;;
 esac

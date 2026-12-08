@@ -2,52 +2,10 @@ package main
 
 import (
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 )
-
-func TestSelectMigrationFiles(t *testing.T) {
-	dir := t.TempDir()
-	files := []string{
-		filepath.Join(dir, "014_chat_message_feedback.sql"),
-		filepath.Join(dir, "013_chat_message_editing.sql"),
-	}
-
-	selected, err := selectMigrationFiles(files, "014_chat_message_feedback.sql")
-	if err != nil {
-		t.Fatalf("select migration: %v", err)
-	}
-	if len(selected) != 1 || selected[0] != files[0] {
-		t.Fatalf("expected only migration 014, got %v", selected)
-	}
-
-	all, err := selectMigrationFiles(files, "")
-	if err != nil {
-		t.Fatalf("select all migrations: %v", err)
-	}
-	if len(all) != 2 || filepath.Base(all[0]) != "013_chat_message_editing.sql" {
-		t.Fatalf("expected sorted migrations, got %v", all)
-	}
-}
-
-func TestSelectMigrationFilesRejectsUnsafeOrUnknownNames(t *testing.T) {
-	files := []string{filepath.Join(t.TempDir(), "014_chat_message_feedback.sql")}
-	for _, name := range []string{
-		"../014_chat_message_feedback.sql",
-		`..\014_chat_message_feedback.sql`,
-		"missing.sql",
-		"014_chat_message_feedback.txt",
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, err := selectMigrationFiles(files, name)
-			if err == nil {
-				t.Fatalf("expected %q to be rejected", name)
-			}
-		})
-	}
-}
 
 func TestWorkspacePreferenceMigrationCanBeReapplied(t *testing.T) {
 	sql, err := os.ReadFile("../../migrations/008_kb_workspace_preference.sql")

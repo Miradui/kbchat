@@ -1,9 +1,10 @@
 # 当前交接
 
-更新：2026-12-07。本页只保留继续工作需要的当前状态；长期合同见 [文档导航](README.md)，历史验证按版本保留在 [验证记录](14-verification.md)，未关闭事项见 [有效待办](15-backlog.md)。
+更新：2026-12-08。本页只保留继续工作需要的当前状态；长期合同见 [文档导航](README.md)，历史验证按版本保留在 [验证记录](14-verification.md)，未关闭事项见 [有效待办](15-backlog.md)。
 
 ## 源码与本次工作
 
+- 自动迁移已提供无参数 `rag-migrate` / `release.sh migrate` 和只读状态查询。新库初始化、有台账库补齐缺失项；无台账旧库在PG16上核对完整047结构及048–053差分后接管，未知/缺损结构拒绝。实际验证与独立审查见 [AUTO-MIGRATE-001](14-verification.md#auto-migrate-001迁移台账与自动升级2026-12-07)，本次未执行任何业务库升级或部署。
 - 异步摘要历史修订保护已本地提交 `a6f4b62`，全量后端、专用PG迁移/并发、race、Red/Break及独立审查通过，见 [BUG-SUMMARY-001](14-verification.md#bug-summary-001异步摘要历史修订保护2026-12-07)。升级须显式补齐052/053；053首次清空旧派生摘要，保留聊天原文，重复执行保留新摘要。本次未推送或部署。
 - 多子查询已改为按局部排名轮询合并，首轮保障各子问题候选、重复不耗名额、非正单文档上限不限制，并保留实际降级和引用顺序；全量后端、race、Red/Break及独立审查通过，独立交付见 [BUG-SUBQUERY-001](14-verification.md#bug-subquery-001多子查询按局部排名合并2026-12-07)。真实模型质量与时延未重新测量，11月固定题集不能作为本次改动后的成绩。
 - 开发分支为 `dev`。第一批优化从干净的 `7b45883` 开始；本次目标、验证与最终提交回执见 [OPT-BATCH1-001](14-verification.md#opt-batch1-001第一批可靠性修复与工程整理2026-12-01)。每次开始仍需核对实际 Git 状态，不能把本页当作实时工作区清单。
@@ -21,7 +22,7 @@
 | 问答交互 | 首页直接发送、中文IME保护、安全Markdown原文、引用定位和预览分栏已实现；历史检查范围见 FEAT-HOME-001、BUG-IME-001、BUG-MD-001、BUG-PREVIEW-001、BUG-PALETTE-001 的 [验证记录](14-verification.md) |
 | 功能收敛 | 分支创建、个人提问模板、搜索CSV与标题模型已退役；历史会话/分支读取、收藏、导出、OCR、费用、偏好保留，见 [FEAT-SLIM-001](14-verification.md#feat-slim-001已确认功能收敛2026-11-19) |
 | 可观测性 | Recorder、OTel Trace/Metrics及可选Collector/Prometheus/Grafana/Jaeger已合入；现行配置与边界见 [可观测性](38-observability.md) |
-| 测试与交付 | 手动 [benchmarks/evals](../benchmarks/README.md)、Docker/Compose单实例发布工具、显式迁移、管理员初始化及备份恢复已具备；CI保留前后端两个job，其他发布/观测检查按需手动执行 |
+| 测试与交付 | 手动 [benchmarks/evals](../benchmarks/README.md)、Docker/Compose单实例发布工具、自动迁移台账/已知旧库接管、管理员初始化及备份恢复已具备；CI保留前后端两个job，其他发布/观测检查按需手动执行 |
 
 ## 最近有效验证入口
 
@@ -48,6 +49,6 @@
 ## 继续工作
 
 1. 按当前请求和 [有效待办](15-backlog.md) 选择目标，草案与旧计划不自动转为实现任务。
-2. 接续工作时先读OPT-BATCH1-001的完成证据及本地提交；后续代码变化仍须按影响范围重新检查。
+2. 接续工作时先读AUTO-MIGRATE-001、BUG-SUMMARY-001和BUG-SUBQUERY-001的当前证据；后续代码变化仍须按影响范围重新检查。
 3. 发布前固定版本、环境及授权目标；迁移、真实模型和worker写入按 [执行边界](00-ai-development-guide.md#执行边界) 办理。
 4. 完成后更新本页的当前结论、验证入口与未满足项，详细结果只在验证记录维护。

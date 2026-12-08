@@ -587,7 +587,7 @@ USING paradedb (
 
 ## 文档任务追踪上下文（049）
 
-`049_document_job_traceparent.sql` 增加 `document_jobs.traceparent VARCHAR(55) NOT NULL DEFAULT ''`，用于恢复worker父上下文，历史任务不回填，也不公开到DTO。模型、worker和启动只读检查均已接入；缺列时启动明确拒绝。该迁移可重复执行，与 `049_retire_personal_chat_features.sql` 保留各自已使用的完整文件名；新库按文件名执行全部迁移，已有库分别补齐缺失文件，两者互不依赖。监控合同见 [可观测性](38-observability.md)。
+`049_document_job_traceparent.sql` 增加 `document_jobs.traceparent VARCHAR(55) NOT NULL DEFAULT ''`，用于恢复worker父上下文，历史任务不回填，也不公开到DTO。模型、worker和启动只读检查均已接入；缺列时启动明确拒绝。该迁移与 `049_retire_personal_chat_features.sql` 按完整文件名独立记入台账，runner自动补齐缺失文件，两者互不依赖。监控合同见 [可观测性](38-observability.md)。
 
 ## ParadeDB BM25 关键词索引（050）
 
@@ -608,3 +608,22 @@ USING paradedb (
 后台摘要在锁定会话行的短事务内读取修订号、现有摘要与有序历史，事务外调用模型。写回在同一会话行锁内核对修订号、新锚点归属及存活，并在 Go 侧按 `(CreatedAt, ID)` 判断新锚点严格晚于已有有效锚点；旧锚点为空或对应消息不存在时不限制前进位置。过期、同锚点及倒退结果跳过，不能覆盖有效摘要。编辑覆盖摘要锚点时整段清空，否则保留锚点之前的整段摘要。
 
 053 的 `DO $$` 块只在目标表尚无 `history_revision` 列时加列，并清空旧的三个派生摘要字段；聊天原文保留，摘要按需重建。重复执行已应用的053不清除之后生成的摘要。升级须停止旧写入者，旧程序不认识修订号，不能与新程序重叠运行。
+
+## schema_migrations 与自动升级
+
+`cmd/migrate` 使用 `internal/migration`，默认按完整文件名自动执行尚未登记的SQL；不再默认重放所有历史文件。台账由runner创建于连接的 `current_schema()`，不纳入业务模型的AutoMigrate：
+
+```sql
+CREATE TABLE schema_migrations (
+    filename TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    source TEXT NOT NULL CHECK (source IN ('applied', 'adopted'))
+);
+```
+
+原始SQL字节在运行开始时读取并计算SHA-256。两份010和两份049以完整文件名分别跟踪；所有已登记文件在新迁移前验证存在且校验值一致。每份SQL和其 `applied` 记录同事务提交，失败回滚该文件；已成功文件保留，下次重试继续。固定数据库连接上的advisory lock按数据库/schema区分，覆盖检查、旧库接管和全部迁移，取消或退出释放锁。
+
+无台账已有库通过固定的PG16 047完整catalog基线和048–053独立结构差分识别；基线绑定55份历史SQL校验值。列类型/默认值/空值、PK/FK/CHECK、索引及其有效性、RLS/触发器等须一致，向量列允许保留已有显式维度。结构未知、部分升级或缺损时不写台账、不盲目重放。已支持结构以 `adopted` 登记；其时间是本次接管时间，不证明历史执行时间或数据回填历史。旧052升级会执行053清空派生摘要；已存在完整053结构时接管保留新摘要。具体运行边界见 [数据库升级](13-deployment.md#73-已有数据库)。
+
+`-status` 只读展示 `applied`、`pending`、`adoptable`，不创建台账；`-migration FILE.sql` 只限制升级终点，自动包含缺失前置项，不强制重跑已登记文件。新变更应新增SQL，不修改已发布文件。普通server启动仍只读检查结构。

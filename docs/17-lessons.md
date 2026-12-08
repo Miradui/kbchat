@@ -49,3 +49,10 @@
 - 处理：六个同族测试在 `testing/synctest` 中统一时间并推进到月首中午，原样本和断言不变；在bubble结束前清理SQLite连接，生产查询未修改。修复前目标失败，修复后相关race、全量后端及独立18次定向执行通过。
 - 证据：[本批验收](14-verification.md#opt-batch1-001第一批可靠性修复与工程整理2026-12-01)、[测试时钟](../backend/internal/service/chat_knowledge_gap_category_test.go)，日志在 `output/opt-batch1-20261201/month-test/`。
 - Seen **1×**：2026-12-01 / OPT-BATCH1-001；未晋升新的常驻规则。
+
+## LES-007：数据库结构指纹必须保留SQL语义与实际约束执行状态
+
+- 事件：2026-12-07 的AUTO-MIGRATE-001首审发现，旧库识别把所有SQL文本中的schema前缀直接替换，并排除了内部触发器。专用PostgreSQL复现确认：默认值 `'public.private'` 被误视为 `'private'`，禁用外键触发器的库也被接受；未对业务库执行接管。
+- 处理：2026-12-08改为仅归一化标识符token中的schema限定，保留字符串常量；指纹纳入外键内部触发器的启用、延迟及函数/表信息，不比较含OID的触发器名称。重新在全新专用数据库生成基线，加入SQL字面量、quoted schema和禁用外键回归；同一复现由Red转绿。
+- 证据：[自动迁移验收](14-verification.md#auto-migrate-001迁移台账与自动升级2026-12-07)、[结构读取](../backend/internal/migration/catalog.go)、[真实数据库回归](../backend/internal/migration/legacy_postgres_test.go)；日志 `output/auto-migrate-20261207/review-red.log`、`review-green.log` 和 `review-fix-pg.log`。
+- Seen **1×**：2026-12-08 / AUTO-MIGRATE-001修复复盘；跨日接续同一次事件不重复计数，未晋升常驻规则。

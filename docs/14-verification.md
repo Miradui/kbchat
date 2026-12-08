@@ -75,7 +75,8 @@
 | 目的 | 工作目录 | 命令 | 影响 |
 | --- | --- | --- | --- |
 | 依赖诊断 | `backend` | `go run ./cmd/doctor` | 访问实际配置的数据库/Redis等依赖，不等同于模型质量验收 |
-| 全新数据库初始化 | `backend` | `go run ./cmd/migrate` | 执行 SQL 写入；已有库只按部署记录执行缺失迁移 |
+| 数据库初始化/升级 | `backend` | `go run ./cmd/migrate` | 自动补齐台账缺失SQL；无台账旧库先核对已知结构；已有业务目标须停写备份 |
+| 迁移状态 | `backend` | `go run ./cmd/migrate -status` | 只读显示已完成/待执行/可接管项，不创建台账 |
 | 本地开发账号 | `backend` | `go run ./cmd/seed` | 创建账号，不覆盖已存在账号；生产不用默认开发口令 |
 | 首位系统管理员 | `backend` | `go run ./cmd/bootstrap-admin -username admin` | 提升明确选定的已有账号；新建与密码要求见部署指南 |
 | 后端开发服务 | `backend` | `go run ./cmd/server` | 启动 API 与文档/清理/评测 worker，可能写真实数据或调用模型 |
@@ -95,6 +96,8 @@
 MinIO 测试若省略 `RAG_TEST_MINIO_BUCKET` 会回落到 `rag-documents`，不是强制隔离保护；`EnsureReady` 可能创建 bucket。操作者须显式指定已授权测试 bucket，并核对对象上传与删除范围，不因 UUID 对象路径自动取得业务 bucket 授权。
 
 repository 的测试 schema 使用 `rag_it_<UTC 时间戳>_<随机>`，连接带 `lock_timeout=5s`、`statement_timeout=60s`。正常结束自动清理；测试进程被强制中止时 cleanup 可能不执行，后续测试只回收超过 24 小时的同格式 schema。其他 schema 不受影响。
+
+`internal/migration` 的旧库接管测试使用同一显式DSN，但会在该专用测试服务器创建并删除随机 `rag_migration_*` 数据库，因此测试账号需要CREATEDB权限。独立数据库避免历史004的跨schema同名约束探针污染基线；只向可丢弃测试实例提供此DSN。普通测试不改指纹文件；`RAG_TEST_GENERATE_LEGACY=1` 专用于显式重新生成维护用指纹，运行方式见 `backend/internal/migration/testdata/README.md`。
 
 ### 模型合同
 
@@ -125,6 +128,25 @@ repository 的测试 schema 使用 `rag_it_<UTC 时间戳>_<随机>`，连接带
 7. 记录未覆盖项与剩余风险，按 [有效待办](15-backlog.md) 判断其是否影响本次发布；不得把未知状态标为通过。
 
 ## 已有证据索引
+
+### AUTO-MIGRATE-001：迁移台账与自动升级（2026-12-07）
+
+状态：2026-12-08完成本地实现、验证与独立补审，Infrastructure / L3。基线为干净 `dev@6bed5d965674d9295425830e26a97109a939be1b`。用户要求不指定SQL、自动升级；范围为migration CLI/runner、已知旧库接管、部署命令及文档，不包括更换业务数据库镜像、启动时隐式迁移或实际业务部署。
+
+实现：完整文件名/SHA-256/source台账、逐文件SQL与登记原子提交、连接级advisory lock、只读status及可选升级终点。主代理在独立ParadeDB生成PG16的047 catalog基线和后续7份迁移差分（绑定55份SQL），完整结构识别后自动接管048–053组合；不识别的旧库不写台账。历史004的跨schema同名约束冲突在写入前拒绝，保留原SQL校验值。
+
+| 验收 | 结果与证据 |
+| --- | --- |
+| C01 行为 | 新库初始化、有台账补齐、已知旧库接管均无需逐条指定SQL；默认server仍只读检查。旧库支持范围为PG16完整047及048–053组合，结构不符/更早版本拒绝，不宣称任意遗留库均可自动识别 |
+| C02 构建 | Go 1.27.4，后端 `go vet ./...`、`go build ./...` 与实际CLI二进制构建通过；Bash语法与本地文档链接检查通过 |
+| C03 Red/Break | 首审两P2在专用PG明确Red：SQL字符串默认值错误归一化、禁用FK内部触发器仍被接管；相同复现修复后转绿。隔离撤掉checksum、advisory lock、完整catalog比对分别检出目标失败，见 `review-red.log`、`review-green.log`、`break-checksum.log`、`break-lock.log`、`break-catalog.log`。新台账整体为新增能力，无旧实现可回退，关键规则以Break验收 |
+| C04 回归 | 最终 `go test ./... -count=1` 含PG的27个测试包通过；migration/CLI真实PG `-race`通过；部署脚本5项夹具通过；覆盖并发只执行一次、锁取消、SQL失败/台账失败回滚重试、双010/049、checksum/未知记录提前拒绝、status零写入 |
+| C05 数据库/CLI | 专用ParadeDB v0.26.8-pg16；55份真实SQL新库升级、047/单独trace049/单独retire049/052/053接管及数据保留通过，1024维不变、旧052摘要清空/053新摘要保留；FK/index/部分052/错误BM25/NOT VALID/业务触发器/外键内部触发器状态漂移拒绝及quoted schema测试通过。实际CLI首次55份、重跑0份、状态不建表，见 `cli-final-result.json` |
+| C06 身份/限制 | 冻结候选 `final-candidate.json`；补审核对候选及55份SQL共73文件无变化。未推送、未查询远端CI、未部署或操作业务库。未运行前端/模型质量/完整Compose构建；只涉及CLI和部署命令，用真实CLI+PG及脚本夹具验证 |
+
+分工：`migration_legacy_design`（architect）只读核对55份SQL和旧库边界；`auto_migrate_runner_impl`（backend）实现runner/CLI及测试5文件并完成夹具/race/vet/build；主代理实现catalog/legacy/manifest及PG回归、部署入口/文档，执行全量、实际CLI、Red/Break；`auto_migrate_review`（reviewer）首审发现上述两P2，主代理修复；新 `auto_migrate_final_review`（reviewer）补审无发现，独立夹具和部署5项通过。所有只读代理无修改，最终集成由主代理验收。
+
+运行产物在被Git忽略的 `output/auto-migrate-20261207/`：`final-full.log`、`final-race.log`、`review-fix-pg.log`、`schema-qualification.log`及上列回执。继承真实服务入口已清除，只设置本任务新建容器的测试DSN；临时数据库/容器清理回执与提交身份另存同目录。失败和修复见 [LES-007](17-lessons.md#les-007数据库结构指纹必须保留sql语义与实际约束执行状态)。
 
 ### BUG-SUBQUERY-001：多子查询按局部排名合并（2026-12-07）
 

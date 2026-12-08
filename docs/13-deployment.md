@@ -23,7 +23,7 @@ Docker完整单实例部署使用 [compose.production.yml](../deploy/compose.pro
 3. 前端生产构建输出到 `frontend/dist`，仓库不提交该目录。
 4. 前端默认请求同源 `/api/v1`，推荐通过 Nginx 同源反代。
 5. 项目支持显式 CORS 来源白名单；优先同域反向代理，跨域时按 `CORS_ALLOWED_ORIGINS` 配置实际前端来源。
-6. migration runner没有版本台账；全新库可全量执行，已有库只能按部署记录选择未应用文件。
+6. migration runner通过 `schema_migrations` 自动跟踪完整文件名和校验值；新库初始化、已有库补齐缺失项，无台账旧库须通过已知结构识别。
 7. `/healthz`及`/api/v1/healthz`始终返回HTTP 200，同时在响应体汇总已配置的数据库、Redis、存储状态；不探测模型，不能只据200判断就绪。
 
 由于内置 worker 的任务领取约束，在没有额外验证前，生产环境只运行一个 backend 实例。MinIO 解决共享文件存储问题，但不改变 worker 的单实例约束。
@@ -224,13 +224,13 @@ cd /opt/rag/app/backend
 ./bin/rag-migrate
 ```
 
-该命令会按文件名顺序执行 `backend/migrations/*.sql`。
+该命令按完整文件名顺序执行 `backend/migrations/*.sql` 并创建迁移台账；重复运行跳过已完成文件。
 
 生产及默认启动调用只读 `database.EnsureSchema`，缺失结构由显式SQL迁移补齐；只有非production且 `RAG_ALLOW_AUTOMIGRATE=true` 才允许可丢弃开发库创建缺表。GORM建表不等同于SQL迁移，不能用该开关补生产迁移。
 
 ### 7.3 已有数据库
 
-根据 [当前迁移要求](03-database-design.md) 与目标库的实际记录逐文件补齐，不根据旧交接猜测当前版本；同编号文件以完整文件名为准。
+停止旧写入者并备份后，运行同一迁移命令自动补齐缺失项；不再手工逐个指定SQL。同编号文件以完整文件名为身份，查看状态无需改库。
 
 | 迁移范围 | 关键内容与额外操作 |
 | --- | --- |
@@ -250,28 +250,26 @@ cd /opt/rag/app/backend
 | 052_chat_session_context_summary | 增加会话摘要、消息锚点和摘要时间；缺列时启动拒绝 |
 | 053_chat_session_history_revision | 增加历史修订号，首次应用清空旧派生摘要，保留聊天原文；重复执行保留新摘要 |
 
-当前dev有两份独立049迁移，沿用各分支已使用的完整文件名，runner不会按数字去重。按目标库记录分别补齐：只应用到047时先执行048；已执行退役049的本机库仍需追踪049，已执行追踪049的旧监控库仍需退役049。仅运行缺失项，备份并停止旧写入者后执行：
+两份010、两份049均独立跟踪。备份并停止旧写入者后执行：
 
 ```bash
-./bin/rag-migrate -migration 048_chat_message_general_intent.sql
-./bin/rag-migrate -migration 049_document_job_traceparent.sql
-./bin/rag-migrate -migration 049_retire_personal_chat_features.sql
-# 仅在已完成ParadeDB切换且尚缺050时执行：
-./bin/rag-migrate -migration 050_paradedb_bm25.sql -timeout 30m
-./bin/rag-migrate -migration 051_document_resource_limits.sql
-./bin/rag-migrate -migration 052_chat_session_context_summary.sql
-./bin/rag-migrate -migration 053_chat_session_history_revision.sql
+./bin/rag-migrate -status
+./bin/rag-migrate -timeout 30m
 ```
 
-上述命令按目标台账仅选择缺失项。原pgvector镜像没有所需pg_search，不能仅执行050或直接依赖程序启动完成数据库切换；旧安装的完整切换/恢复及回退演练仍见 [发布待办](15-backlog.md#发布与验证)。已经完成ParadeDB与050的目标，停写备份后补齐缺失的051–053并验证生产启动。051保留旧错误记录；053只在首次加列时清空旧派生摘要，重复执行保留新摘要，聊天原文始终保留。旧进程不会递增历史修订号，必须在迁移和启动新版前停止，不能重叠发布。
+runner在固定连接持有数据库/schema维度的advisory lock，每份SQL与台账登记原子提交；失败回滚当前文件，已成功文件不重跑。台账登记完整文件名、原始文件SHA-256、执行/接管时间及来源；已执行文件校验不符或台账出现当前发布包未知文件时提前停止。
+
+无台账旧库仅在PostgreSQL16且完整结构匹配047及后续已知增量时自动接管：比较列类型/空值/默认值、完整约束、索引及触发器/RLS等，分别识别048、两份049、050–053，保留已有向量维度。结构缺损、未知修改、AutoMigrate近似结构或047以前版本拒绝接管且不写台账，需按历史版本先整理到已知基线。接管记录是当前结构被接受的时间，不是历史执行时间，也不能恢复过去数据回填证据。
+
+原pgvector镜像没有所需pg_search，仍需先完成ParadeDB切换；完整切换/恢复及回退演练见 [发布待办](15-backlog.md#发布与验证)。已经完成ParadeDB的目标由runner补齐缺失项并验证生产启动。051保留旧错误记录；053只在首次加列时清空旧派生摘要，聊天原文保留，已应用053的库接管时不清新摘要。旧进程须在迁移前停止，不能重叠发布。
 
 退役049会删除个人提问模板正文，回退须恢复对应备份及原结构；它不删除历史分支消息、来源链接、收藏备注或标题费用记录。
 
 先备份并停止旧写入者，再迁移并启动匹配的前后端。迁移不会自动重建向量或回填OCR/旧来源，确需重处理时单独执行。不要用AutoMigrate补迁移：它可能创建缺少CHECK/外键的表，使后续`CREATE TABLE IF NOT EXISTS`跳过真实结构。当前发布要求检查以迁移与实际启动入口为准。
 
-`-migration`只接受`migrations/`中的完整文件名，不接受路径；单文件在一个事务中执行，但不会检查前置迁移，必须保留部署台账。
+可选 `-migration` 只接受完整文件名，表示迁移至该目标并自动执行缺失前置项，已完成文件不强制重跑；默认总超时30分钟包含等待锁时间，可用 `-timeout` 调整。维护者应新增SQL修正已发布行为，不修改已登记历史SQL。
 
-升级到 `timestamptz` 时，确认 001–022 已执行，备份数据库并停止旧版 backend 和 worker，再执行：
+以下023/024步骤保留为047以前旧库的历史升级说明：需要使用对应历史版本的迁移工具，先备份停写并按原部署记录执行；当前自动runner不会猜测这些无台账旧结构。升级到 `timestamptz` 时，确认001–022已执行后使用历史工具执行：
 
 ```bash
 ./bin/rag-migrate -migration 023_timestamps_with_time_zone.sql
@@ -294,7 +292,7 @@ cd /opt/rag/app/backend
 
 1. 停止旧版 backend/worker 写入，使用 `pg_dump -F c` 备份原库并核对 `pg_restore --list`。
 2. 启动 `paradedb/paradedb:v0.26.8-pg16`，在目标库先执行 `CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_search;`，再用 `pg_restore --no-owner --no-privileges` 恢复数据。
-3. 执行 `./bin/rag-migrate -migration 050_paradedb_bm25.sql -timeout 30m` 建立 `idx_chunks_content_bm25` 索引（直接索引存量 `content`，无需重算 Embedding），用 `./bin/rag-doctor` 核对 `pgvector` 与 `pg_search` 版本后启动新版 backend。
+3. 执行 `./bin/rag-migrate -timeout 30m` 自动接管并补齐缺失迁移（旧库至少满足047基线）；050建立 `idx_chunks_content_bm25` 索引，直接索引存量 `content`，无需重算Embedding。用 `./bin/rag-doctor` 核对扩展/向量维度并验证生产启动。
 
 ### 7.4 初始化系统管理员
 
@@ -562,11 +560,11 @@ try_files $uri $uri/ /index.html;
 
 ## 15. 生产部署待补齐事项
 
-前后端Dockerfile及完整单实例Compose、显式迁移和备份恢复脚本已提供；自动TLS、迁移版本台账、自动发布/回滚及多实例任务租约仍未交付。缺口与启动条件集中见 [有效待办](15-backlog.md)，发布判断见 [验证清单](14-verification.md#候选版本发布清单)。
+前后端Dockerfile及完整单实例Compose、自动选择缺失SQL的迁移台账和备份恢复脚本已提供；自动TLS、自动发布/回滚及多实例任务租约仍未交付。缺口与启动条件集中见 [有效待办](15-backlog.md)，发布判断见 [验证清单](14-verification.md#候选版本发布清单)。
 
 ## Embedding 模型切换与重建
 
-升级前执行 `go run ./cmd/migrate -migration 029_document_embedding_identity.sql`。迁移可重复执行，只增加两个可空列，不改存量向量。新版 server 在启动 worker 前验证向量列维度，doctor 同样报告不匹配。
+升级前运行 `go run ./cmd/migrate` 补齐缺失迁移；029负责向量来源两个可空列，不改存量向量。无台账且早于047的库需先按上文历史升级步骤整理。server在启动worker前验证向量列维度，doctor同样报告不匹配。
 
 在 backend 目录执行：
 
