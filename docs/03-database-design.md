@@ -1,8 +1,18 @@
 # 数据库设计
 
-数据库为PostgreSQL + pgvector + pg_search（推荐使用 `paradedb/paradedb:v0.26.8-pg16`），需启用 `CREATE EXTENSION IF NOT EXISTS vector` 与 `CREATE EXTENSION IF NOT EXISTS pg_search`。当前dev的迁移最高为 **051**，以 [SQL迁移](../backend/migrations) 和 [启动检查](../backend/internal/database/database.go) 核对实际要求。本页SQL是字段/关系摘录，不替代迁移；初始化、升级和备份见 [部署运维](13-deployment.md#7-数据库初始化和升级)。权限以 [API能力矩阵](04-api-design.md#权限与能力矩阵) 为准。
+数据库为PostgreSQL + pgvector + pg_search（推荐使用 `paradedb/paradedb:v0.26.8-pg16`），需启用 `CREATE EXTENSION IF NOT EXISTS vector` 与 `CREATE EXTENSION IF NOT EXISTS pg_search`。迁移要求以 [SQL迁移](../backend/migrations)、[启动检查](../backend/internal/database/database.go) 和文末迁移说明共同核对。本页SQL是字段/关系摘录，不替代迁移；初始化、升级和备份见 [部署运维](13-deployment.md#7-数据库初始化和升级)。权限以 [API能力矩阵](04-api-design.md#权限与能力矩阵) 为准。
 
 表按账户、知识管理、文档、任务、会话和评测分组，迁移补充集中在文末。不得把文件二进制写入数据库。
+
+## 阅读入口
+
+| 主题 | 章节 |
+| --- | --- |
+| 基础约定 | [时间约定](#时间约定)、[users](#users) |
+| 知识库与成员 | [knowledge_bases](#knowledge_bases)、[knowledge_base_members](#knowledge_base_members) |
+| 资料与任务 | [documents](#documents)、[document_chunks](#document_chunks)、[document_jobs](#document_jobs)、[storage_cleanup_jobs](#storage_cleanup_jobs) |
+| 会话与用量 | [chat_sessions](#chat_sessions)、[chat_messages](#chat_messages)、[evaluation_cases 与 evaluation_runs](#evaluation_cases-与-evaluation_runs)、[model_usage_records](#model_usage_records) |
+| 索引与升级 | [索引](#索引)、[会话滚动摘要（052）](#会话滚动摘要052)、[会话历史修订号（053）](#会话历史修订号053)、[schema_migrations 与自动升级](#schema_migrations-与自动升级) |
 
 ## 时间约定
 
@@ -469,7 +479,7 @@ CREATE INDEX idx_model_usage_kb_created ON model_usage_records (knowledge_base_i
 CREATE INDEX idx_model_usage_user_created ON model_usage_records (user_id, created_at);
 ```
 
-每次模型调用一行：`purpose` 为 `intent` / `answer` / `title` / `evaluation`；`provider` 为 `MODEL_PROVIDER`；`model` 为请求时使用的模型名（全局配置或知识库覆盖），不采用服务商响应中回显的别名，以便与 `MODEL_PRICING` 和 `CHAT_ALLOWED_MODELS` 对应；2026-09-26 之前写入的行可能是回显名。token 列在 Provider 未返回 usage 时为 NULL，不估算。Chat 的 intent / answer 调用在助手消息落库后关联 `message_id`；历史 title 记录继续保留并参与成本查询，不再产生新的标题模型调用（2026-09-28 之前的标题记录可能为空，不回填）；评测调用 `session_id` 与 `message_id` 为 NULL，只归属知识库。`latency_ms` 是该次模型调用自身的耗时。
+每次模型调用一行：`purpose` 为 `intent` / `answer` / `summary` / `evaluation`，历史 `title` 保留；`provider` 为 `MODEL_PROVIDER`；`model` 为请求时使用的模型名（全局配置、辅助模型或知识库覆盖），不采用服务商响应中回显的别名，以便与 `MODEL_PRICING` 和 `CHAT_ALLOWED_MODELS` 对应；2026-09-26 之前写入的行可能是回显名。token 列在 Provider 未返回 usage 时为 NULL，不估算。Chat 的 intent / answer 调用在助手消息落库后关联 `message_id`；summary 记录会话及其首选知识库，`message_id` 为空；历史 title 记录继续保留并参与成本查询，不再产生新的标题模型调用（2026-09-28 之前的标题记录可能为空，不回填）；评测调用 `session_id` 与 `message_id` 为 NULL，只归属知识库。`latency_ms` 是该次模型调用自身的耗时。
 
 ## 已发布 PDF 文本快照（043）
 

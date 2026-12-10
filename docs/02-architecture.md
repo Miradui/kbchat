@@ -9,7 +9,7 @@ React Frontend
     | HTTP JSON / Multipart / SSE
     v
 Gin Backend
-    |-- PostgreSQL + pgvector
+    |-- PostgreSQL + pgvector + pg_search (BM25)
     |-- Redis
     |-- Document Storage (Local / MinIO S3)
     |-- Embedding / Rerank / Chat Providers
@@ -86,8 +86,9 @@ MinIO bucket 保持私有。下载和预览经过 JWT 与知识库能力校验�
 React -> Chat API -> 会话归属与知识库能力校验 -> 最近历史
       -> Chat Provider 输出 intent 和 standaloneQuery
       -> conversation：基于历史回答，citations=[]
+      -> general：通用知识回答，不检索，citations=[]
       -> knowledge_base：Redis query embedding cache -> Embedding Provider（miss / error）
-                         -> pgvector TopN -> 关键词召回 -> RRF -> Rerank TopK
+                         -> pgvector TopN + BM25 关键词召回 -> RRF -> Rerank TopK
                          -> Prompt（系统约束 + 最近历史 + 本轮 chunks）
                          -> Chat Provider -> 保存消息 -> answer 和 citations
 ```

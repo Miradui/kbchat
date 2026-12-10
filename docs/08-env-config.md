@@ -2,6 +2,14 @@
 
 以根目录 [`.env.example`](../.env.example) 为配置模板，不提交真实值。进程环境优先于磁盘 `.env`，后者只补齐未设置的变量。前端Vite不自动读取根 `.env`，模型密钥只放后端。安装步骤见 [README](../README.md)，生产操作见 [部署运维](13-deployment.md)。
 
+## 阅读入口
+
+| 主题 | 章节 |
+| --- | --- |
+| 变量与安全 | [配置说明](#配置说明)、[配置安全与约束](#配置安全与约束) |
+| 模型与检索 | [回答模型与用量配置](#回答模型与用量配置)、[Embedding 维度约束](#embedding-维度约束)、[Embedding 配置变更](#embedding-配置变更)、[Rerank Provider 约束](#rerank-provider-约束)、[关键词召回](#关键词召回) |
+| 依赖服务 | [Redis 限流与 query embedding 缓存](#redis-限流与-query-embedding-缓存)、[文档工作流：PDF OCR 配置](#文档工作流pdf-ocr-配置)、[OpenTelemetry](#opentelemetry) |
+
 ## 配置说明
 
 | 变量 | 默认值 | 说明 |
@@ -45,7 +53,7 @@
 | `RERANK_BASE_URL` | `https://api.openai.com/v1` | Rerank OpenAI-compatible 地址 |
 | `RERANK_API_KEY` | 无 | Rerank API Key |
 | `RERANK_MODEL` | `rerank-model-name` | Rerank 模型 |
-| `RERANK_FAILURE_MODE` | `strict` | Rerank 失败策略：`strict` 返回 `RERANK_FAILED`；`fallback` 降级为 vector topK 并标记 `rerankFallback` |
+| `RERANK_FAILURE_MODE` | `strict` | Rerank 失败策略：`strict` 返回 `RERANK_FAILED`；`fallback` 从本轮召回/融合候选选择 TopK 并标记 `rerankFallback`，见下文失败策略 |
 | `STORAGE_PROVIDER` | `local` | 文档存储实现：`local` 或 `minio` |
 | `STORAGE_OPERATION_TIMEOUT` | `2m` | 单次 MinIO 存储操作、上传失败补偿删除和 cleanup worker 删除的超时，使用 Go duration 格式；仅 MinIO 模式要求为正数 |
 | `UPLOAD_DIR` | `./uploads` | 本地上传目录；MinIO 模式仍用于读取切换前的存量文件 |
@@ -99,7 +107,7 @@ embedding vector(1536)
 4. 清理或重新生成旧 chunks embedding。
 5. 更新本文档和 `03-database-design.md`。
 
-使用 Qwen3 Embedding 时，Provider 必须请求输出 `1536` 维，与 `document_chunks.embedding vector(1536)` 一致，且不超过 pgvector `vector` 类型 HNSW 索引的 2000 维上限。
+Provider 按 `EMBEDDING_DIMENSION` 请求并校验输出维度，默认 `1536`；使用 Qwen3 或其他模型时同样须与数据库向量列一致，不能因模型名称固定要求1536维。使用其他维度前完成上述迁移与重建，且不超过 pgvector `vector` 类型 HNSW 索引的 2000 维上限。
 
 ## Embedding 配置变更
 
@@ -107,7 +115,7 @@ embedding vector(1536)
 
 ## Rerank Provider 约束
 
-当 `RERANK_ENABLED=true` 时，后端会创建真实 OpenAI-compatible Rerank Provider；当 `RERANK_ENABLED=false` 时使用 disabled provider，检索结果按向量顺序截断到 `RERANK_TOP_K`，`rerankScore` 为空。
+当 `RERANK_ENABLED=true` 时，后端会创建真实 OpenAI-compatible Rerank Provider；关闭时跳过精排，`rerankScore` 为空。关闭或失败降级后的候选、阈值和多样性选择统一见 [RAG 失败策略](05-rag-pipeline.md#rerank-provider-与失败策略)。
 
 Rerank Provider 请求：
 
@@ -129,9 +137,9 @@ fallback
 
 ## 关键词召回
 
-`KEYWORD_SEARCH_ENABLED=true`（默认）时，检索在向量召回之外执行一次基于 `document_chunks.search_vector` 的关键词召回，两路结果按 RRF 融合后再进入 Rerank；关闭后行为与只有向量召回时完全一致。它只是全局缺省与开关，各知识库通过 `retrievalConfig.enableKeyword` 决定是否使用，搜索接口也可按请求覆盖。
+`KEYWORD_SEARCH_ENABLED=true`（默认）时，检索在向量召回之外使用 ParadeDB `pg_search` 对 `document_chunks.content` 执行 BM25 关键词召回，两路结果按 RRF 融合后进入 Rerank。知识库 `retrievalConfig.enableKeyword` 和搜索请求可控制本次是否启用；全局为 `false` 时均只用向量召回。
 
-关键词索引由后端分词器生成，不依赖 PostgreSQL 中文分词扩展。升级到迁移 024 后需要对既有 chunk 执行一次 `go run ./cmd/reindex-keywords`，否则这些 chunk 在重新处理前不会参与关键词召回；新处理的文档在发布时自动写入。分词规则见 [RAG 规范](05-rag-pipeline.md)“混合召回与融合”。
+数据库须安装并预加载 `pg_search`，迁移050直接为已有及新增 `content` 建立 Jieba/BM25 索引。`search_vector` 与 `reindex-keywords` 仅保留用于过渡兼容，其回填不再是 BM25 召回前提。查询清洗、单库/多库融合和运行期降级见 [混合召回与融合](05-rag-pipeline.md#混合召回与融合)，升级步骤见 [部署运维](13-deployment.md#73-已有数据库)。
 
 ## 文档工作流：PDF OCR 配置
 

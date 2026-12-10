@@ -1,6 +1,16 @@
 # RAG 流程规范
 
-Embedding、Rerank 和 Chat Provider 的普通 JSON 响应统一在解码前限制为 4 MiB；Chat 包括流式不支持后的重试、请求流式却返回 JSON。SSE 每行最多 4 MiB，正常多个事件不按整条流套用此限制。超限返回 Provider 错误，不能把截断结果作为完整回答提交。Embedding 生产批次仍为 16 条、1536 维。DOCX 样式继承缓存已解析结果并识别循环，遍历成本随样式图大小线性增长。
+Embedding、Rerank 和 Chat Provider 的普通 JSON 响应统一在解码前限制为 4 MiB；Chat 包括流式不支持后的重试、请求流式却返回 JSON。SSE 每行最多 4 MiB，正常多个事件不按整条流套用此限制。超限返回 Provider 错误，不能把截断结果作为完整回答提交。Embedding 生产批次为16条，维度由 `EMBEDDING_DIMENSION` 决定（默认1536），须与数据库一致。DOCX 样式继承缓存已解析结果并识别循环，遍历成本随样式图大小线性增长。
+
+## 阅读入口
+
+| 主题 | 章节 |
+| --- | --- |
+| 资料处理 | [文档入库流程](#文档入库流程)、[文档解析范围](#文档解析范围)、[切片规则](#切片规则) |
+| 范围与来源 | [文本来源与向量来源维护](#文本来源与向量来源维护)、[文档版本检索范围](#文档版本检索范围)、[指定文档、校对基线及范围评测](#指定文档校对基线及范围评测) |
+| 召回与精排 | [检索流程](#检索流程)、[混合召回与融合](#混合召回与融合)、[pgvector 查询约束](#pgvector-查询约束)、[Rerank Provider 与失败策略](#rerank-provider-与失败策略) |
+| 回答与上下文 | [统一 Embedding 的多库检索与会话](#统一-embedding-的多库检索与会话)、[多轮上下文规则](#多轮上下文规则)、[Prompt 规则](#prompt-规则)、[无结果处理](#无结果处理) |
+| 诊断与验收 | [检索 Debug Payload](#检索-debug-payload)、[模型用量记录点](#模型用量记录点)、[回答质量回归评测](#回答质量回归评测)、[管线不变量](#管线不变量) |
 
 ## 文档入库流程
 
@@ -16,7 +26,7 @@ Embedding、Rerank 和 Chat Provider 的普通 JSON 响应统一在解码前限�
 -> 文本切片
 -> status=embedding
 -> 按批次生成 Embedding，并持久化 50-95 的真实处理进度
--> 按 chunk 内容生成关键词词元（search_vector）
+-> 按 chunk 内容生成兼容词元（search_vector），发布 content 时维护 ParadeDB BM25 索引
 -> 写入 document_chunks
 -> 原子发布 chunks，status=completed，progress=100
 ```
@@ -254,7 +264,7 @@ Redis 命令默认总等待预算200ms，禁用自动重试；连接/超时失�
 
 1. **索引侧（ParadeDB Jieba）**：迁移 050 在 `document_chunks` 上建立 `idx_chunks_content_bm25`（`USING paradedb (id, knowledge_base_id, document_id, (content::pdb.jieba('trim=true', 'search_mode=true', 'remove_long=64')))`），直接对 `content` 使用内置中文 Jieba 检索模式分词（去掉纯空白词元，丢弃超过 64 字节的超长词元），并将 `id`、`knowledge_base_id`、`document_id` 纳入索引。
 2. **查询侧（`lexer.BM25Query`）**：`pdb.jieba` 仍会把标点符号保留为词元；为避免纯标点或带标点的问句触发标点噪声匹配，查询文本必须先经过 `backend/internal/document/lexer.BM25Query` 清洗——连续 CJK 字符段完整保留交给 Jieba 切词，拉丁字母/数字及内部连接符（`-`、`_`、`.`，去掉末尾连接符、丢弃超过 64 字节的串）统一小写并保留，其余标点、符号和空白仅作分隔符。若清洗后为空字符串，关键词阶段直接返回空，不查询数据库。
-3. 过渡期内，原有 `lexer.Tokenize` 与 `document_chunks.search_vector` 写入保持不变以兼容回退。
+3. 过渡期内，原有 `lexer.Tokenize` 与 `document_chunks.search_vector` 写入保持不变以兼容回退；当前 BM25 查询不依赖旧列回填。
 
 ### 关键词召回（BM25）
 
@@ -311,7 +321,7 @@ fusionScore = Σ 1 / (k + rank_i)    其中 rank_i 为该 chunk 在第 i 路中�
 
 ## Rerank Provider 与失败策略
 
-启用 `RERANK_ENABLED=true` 时，后端使用 OpenAI-compatible Rerank Provider；关闭时跳过 Rerank，按向量召回顺序截断到 `rerankTopK`，并保持 `rerankScore=null`。
+启用 `RERANK_ENABLED=true` 时，后端使用 OpenAI-compatible Rerank Provider；关闭时跳过 Rerank，从本轮召回输入按有效阈值选择并应用单文档多样性上限，保持 `rerankScore=null`。关键词融合完成时阈值使用 `fusionScore`，否则使用 `vectorScore`。
 
 当前 Provider 请求假设：
 
@@ -331,12 +341,12 @@ Content-Type: application/json
 }
 ```
 
-响应必须包含 `results[].index`，并通过 `results[].relevance_score` 或 `results[].score` 提供分数。`index` 映射回向量召回候选的原始顺序，再由服务端映射成 chunk ID。Provider 超时默认为 60s。
+响应必须包含 `results[].index`，并通过 `results[].relevance_score` 或 `results[].score` 提供分数。`index` 映射回本轮送入 Provider 的召回/融合候选顺序，再由服务端映射成 chunk ID。Provider 超时默认为 60s。
 
 失败策略由 `RERANK_FAILURE_MODE` 控制：
 
 1. `strict`：默认值。Rerank 失败返回 `RERANK_FAILED`，不进入 Chat Provider，不伪造答案或引用。
-2. `fallback`：Rerank 失败时保留向量召回顺序，先应用 `scoreThreshold`，再截断到 `rerankTopK`；所有结果 `rerankScore=null`。公共响应只返回稳定原因码 `provider_unavailable`，不得返回 Provider 原始错误文本。fallback 下 citations 仍只能来自最终进入 Prompt 的这些 vector topK chunks。
+2. `fallback`：Rerank 失败时从本轮精排输入先按 `scoreThreshold` 过滤，再按单文档多样性上限选择并回填到 `rerankTopK`；融合完成时比较 `fusionScore`，否则比较 `vectorScore`。所有结果 `rerankScore=null`。公共响应只返回稳定原因码 `provider_unavailable`，不得返回 Provider 原始错误文本。fallback 下 citations 仍只能来自最终进入 Prompt 的这些候选 chunks。
 
 标准检索默认读取当前知识库持久化的 `retrievalConfig`。搜索 API 显式传入的 TopN、TopK 和启用开关可以覆盖知识库配置；Chat 不传覆盖值，始终复用知识库配置。环境变量只提供缺省值和全局 Provider 开关。
 
@@ -536,7 +546,7 @@ debug payload 仍然只来自当前用户拥有的知识库。知识库权限校
 
 ## Chat Rerank Fallback 透传
 
-聊天知识库问答复用标准检索路径。若 `RERANK_FAILURE_MODE=fallback` 且 Rerank 失败，Chat 响应返回 `rerankFallback.used=true` 和原因；citations 来自最终进入 Prompt 的 vector topK chunks，且 `rerankScore=null`。
+聊天知识库问答复用标准检索路径。若 `RERANK_FAILURE_MODE=fallback` 且 Rerank 失败，Chat 响应返回 `rerankFallback.used=true` 和原因；citations 来自按 [失败策略](#rerank-provider-与失败策略) 选择且最终进入 Prompt 的候选 chunks，`rerankScore=null`。
 
 若未发生 fallback，Chat 响应返回 `rerankFallback=null`。若 `RERANK_FAILURE_MODE=strict` 且 Rerank 失败，仍返回 `RERANK_FAILED`，不调用最终回答 Chat Provider，不保存伪造 assistant 消息。
 
@@ -558,7 +568,7 @@ debug payload 仍然只来自当前用户拥有的知识库。知识库权限校
 
 ## 模型用量记录点
 
-每次模型调用写入一条 `model_usage_records`，`purpose` 取值：`intent`（意图分类）、`answer`（Chat 最终回答，含对话型回答）、`evaluation`（评测运行中的回答）。历史 `title` 记录继续保留并参与用量/成本查询，首问摘要命名不再产生模型调用。记录在调用返回后立即写入并携带该次调用自身的耗时；Chat 的记录在助手消息落库后回填 `message_id`，评测记录没有 `session_id` 与 `message_id`，只归属知识库。Provider 未返回 `model` 时记录配置的模型名；token 字段来自 Provider `usage`，不做估算。写入使用与请求脱钩的上下文，客户端断开不丢记录；写入失败只记 warning，不影响回答。
+每次模型调用写入一条 `model_usage_records`，`purpose` 取值：`intent`（意图分类）、`answer`（Chat 最终回答，含对话型回答）、`summary`（异步滚动摘要）和 `evaluation`（评测运行中的回答）；历史 `title` 记录继续保留并参与用量/成本查询，首问摘要命名不再产生模型调用。记录在调用返回后立即写入并携带该次调用自身的耗时；Chat 的 intent / answer 记录在助手消息落库后回填 `message_id`，summary 记录会话及首选知识库但没有 `message_id`，评测记录没有 `session_id` 与 `message_id`，只归属知识库。Provider 未返回 `model` 时记录配置或辅助模型名；token 字段来自 Provider `usage`，不做估算。写入使用与请求脱钩的上下文，客户端断开不丢记录；写入失败只记 warning，不影响回答。
 
 ## 回答质量回归评测
 
@@ -592,11 +602,11 @@ Rerank 错误继续遵循 strict/fallback 配置，降级时保留原有 `rerank
 
 ## 管线不变量
 
-1. 不要跳过 Rerank 直接把召回结果给 LLM。
+1. 标准路径必须经过 Rerank；显式关闭与失败降级只按上述合同执行，不声称已精排。
 2. 不要把未进入 Prompt 的 chunk 放入 citations。
 3. 只在本轮授权范围内检索：手动模式限所选库，自动模式限调用者当前可访问库。
 4. 不要在模型失败时伪造回答。
-5. Rerank 失败默认返回 `RERANK_FAILED`；只有配置 `RERANK_FAILURE_MODE=fallback` 时才允许降级为 vector topK，并必须显式标记 fallback。
+5. Rerank 失败默认返回 `RERANK_FAILED`；只有配置 `RERANK_FAILURE_MODE=fallback` 时才允许使用本轮召回/融合候选按阈值和多样性选择 TopK，并必须显式标记 fallback。
 6. 不要把完整无限历史直接塞进 Prompt；必须受 `CHAT_HISTORY_LIMIT` 控制。
 7. BM25 关键词查询文本必须先经过 `lexer.BM25Query` 清洗标点与超长词元后再调用 ParadeDB `|||`，防止标点噪声命中。
 8. 常识与知识的边界由意图分类模型给出。不要在服务端按关键词、句式或长度二次判定，也不要在分类失败时默认放行：解析失败按 `knowledge_base` 处理，让资料不足的口径来解释，而不是让模型猜。

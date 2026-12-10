@@ -236,7 +236,7 @@ cd /opt/rag/app/backend
 | --- | --- |
 | 001–022 | 初始模型、权限/回收站、质量与头像等历史结构 |
 | 023 | UTC/timestamptz；保持旧值按UTC读取的含义，不自动纠正历史时差 |
-| 024 | tsvector/GIN/HNSW；迁移后执行关键词回填，可按数据量放宽超时 |
+| 024 | tsvector/GIN/HNSW；旧版检索使用关键词回填，当前BM25直接索引content（见050）；按数据量放宽超时 |
 | 025–029 | 账号状态/用量/回答配置及向量来源；旧向量来源保持未知 |
 | 030–033 | 多库关联、自动范围、PDF页摘要、历史分页索引 |
 | 034–039 | 收藏、版本链索引、分支、模板、来源路径及表格错误码 |
@@ -286,7 +286,7 @@ runner在固定连接持有数据库/schema维度的advisory lock，每份SQL与
 ./bin/rag-reindex-keywords
 ```
 
-024 为 `document_chunks` 增加 `search_vector tsvector` 列与 GIN 索引，并用 HNSW 索引替换 ivfflat 向量索引，可重复执行。构建 HNSW 索引会读取整张表，`-timeout` 应按数据量放宽（默认 30 秒只适合空库或小库），并可为会话提高 `maintenance_work_mem`。迁移完成后 `rag-reindex-keywords` 按主键分批回填已有 chunk 的关键词索引，每批独立提交，可中断后重跑；回填期间旧 chunk 继续参与向量召回，只是暂不参与关键词召回。新版 backend 可在回填进行时启动。`-batch` 控制每批数量（默认 200），`-timeout` 默认 1 小时。
+024 为 `document_chunks` 增加 `search_vector tsvector` 列与 GIN 索引，并用 HNSW 索引替换 ivfflat 向量索引，可重复执行。构建 HNSW 索引会读取整张表，`-timeout` 应按数据量放宽（历史工具默认30秒只适合空库或小库），并可为会话提高 `maintenance_work_mem`。在使用024旧检索路径的历史版本中，`rag-reindex-keywords` 按主键分批回填，每批独立提交，可中断后重跑；回填前旧 chunk 仅参与向量召回。`-batch` 默认200，回填 `-timeout` 默认1小时。当前版本的050直接索引已有 `content`，旧 `search_vector` 回填不再是 BM25 召回前提；不能仅完成024就启动要求完整新结构的程序。
 
 从旧版 `pgvector/pgvector:pg16` 升级到 ParadeDB BM25（`050_paradedb_bm25.sql`）时，需先将数据库实例切换为 `paradedb/paradedb:v0.26.8-pg16`（或已安装并预加载 `pg_search` 的 PostgreSQL 16）：
 
