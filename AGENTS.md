@@ -1,12 +1,12 @@
 # Agent 工程入口
 
+通用任务分级、亲读、授权、Git 与多 Agent 编排继承会话加载的全局约定（Codex 默认来源 `~/.codex/AGENTS.md`）。本文件及开发约定只维护项目补充；有意覆盖全局默认时须显式标注。
+
 ## 开始与交付
 
-- 开发使用 `dev` 分支；用户明确指定其他分支时从其要求。修改前检查当前分支、已暂存/未暂存差异和未跟踪文件，保留用户及其他任务的内容。
-- 主代理开始任务时读 [开发约定](docs/00-ai-development-guide.md) 和 [当前交接](docs/12-handoff.md)，确定本次交付、任务类型与风险；未关闭事项见 [有效待办](docs/15-backlog.md)，草案不自动成为实现任务。
-- 只完成当前用户授权的工作，仅在请求需要时修改后端/前端代码；连续完成必要实现、受影响验证、失败修复及文档同步。纯文档任务按文档范围验收；未满足的必需条件保留为待验证并在交付中说明。
-- 主代理亲自完整阅读本次所需的产品、架构、设计、交接依据和即将修改的确切代码/规则；只复用亲读且未变化的内容。按职责委派分析、实现和独立核验，角色、文件所有权、单轮预算与调度遵循 [子代理规则](docs/00-ai-development-guide.md#子代理)；本地提交和推送边界遵循 [Git 约定](docs/00-ai-development-guide.md#git-与内容身份)。
-- 任务风险、C01–C06、Red/Break 触发和版本证据在 [验证与发布验收](docs/14-verification.md#任务风险与验收) 定义；完成结论须绑定实际被检查的内容，历史结果不得冒充当前通过。
+- 开发使用 `dev` 分支；用户明确指定其他分支时从其要求。
+- 主代理开始任务时读 [任务推进](docs/00-ai-development-guide.md#任务推进) 和 [当前交接](docs/12-handoff.md)，确定交付、类型与风险；历史验证只按本次任务关联查阅。未关闭事项见 [有效待办](docs/15-backlog.md)，草案不自动成为实现任务。
+- 通用 S/M/L 决定协作流程，项目 L1–L3 决定验证强度；两者关系、独立审查触发及 C01–C06、Red/Break 见 [风险与验收](docs/14-verification.md#任务风险与验收)。纯文档按文档范围验收。
 
 ## 常驻约束
 
@@ -25,7 +25,9 @@
 
 | 触发 | 读取位置与用途 |
 | --- | --- |
-| 任务启动、Git、子代理、进度或复盘 | [开发约定](docs/00-ai-development-guide.md)：推进方式及记录职责；[交接](docs/12-handoff.md)：当前状态与验证限制 |
+| Git 交付或需要记录被测版本 | [Git 与内容身份](docs/00-ai-development-guide.md#git-与内容身份)：项目提交格式、交付与版本证据入口 |
+| 跨模块协作或使用子代理 | [子代理](docs/00-ai-development-guide.md#子代理)：接口对齐、共享文件写入与测试隔离 |
+| 执行测试、运行工具或启动服务 | [执行边界](docs/00-ai-development-guide.md#执行边界)：夹具、真实目标与副作用 |
 | 产品范围或需求取舍 | [产品说明](docs/01-prd.md)、[有效待办](docs/15-backlog.md)：已确认决定和暂缓条件；需求草案只作讨论依据 |
 | 模块职责、共享机制或 Provider | [架构](docs/02-architecture.md)：服务与前端状态边界 |
 | 数据模型、查询或迁移 | [数据库设计](docs/03-database-design.md)：字段/关系；[部署运维](docs/13-deployment.md#7-数据库初始化和升级)：实际升级步骤 |
@@ -35,7 +37,7 @@
 | 安装、配置或部署 | [README](README.md)、[环境配置](docs/08-env-config.md)、[部署运维](docs/13-deployment.md)：命令、真实目标及默认值 |
 | 诊断、Trace、指标或告警 | [可观测性](docs/38-observability.md)：先区分当前分支实现和历史方案 |
 | 选择检查、真实服务验收或发布 | [验证与发布验收](docs/14-verification.md)：风险、命令、证据和完成条件 |
-| 发生值得保留的失败、修复或正例 | [开发约定的记录规则](docs/00-ai-development-guide.md#进度与-lessons)、[LESSONS](docs/17-lessons.md)：真实事件及证据，不为每次任务凑条目 |
+| 进度、交付或复盘 | [记录规则](docs/00-ai-development-guide.md#进度与-lessons)：记录职责；有值得保留的真实事件再更新 [LESSONS](docs/17-lessons.md) |
 
 ## 命令入口
 
